@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 DIGEST_FILE = Path(__file__).with_name("worker.sha256")
 CLAIM_SECONDS = 22
 ACK_SECONDS = 4
+LEASE_SECONDS = 15
 JOB_SECONDS = 85
 MAX_JOBS = 5
 RECONNECT_SECONDS = 4
@@ -68,6 +69,15 @@ class _Job:
     waiters: int = 0
     claimed: bool = False
     ack_timer: asyncio.TimerHandle | None = None
+    use_lease: bool = False
+    lease_timer: asyncio.TimerHandle | None = None
+
+    def renew(self):
+        if self.lease_timer:
+            self.lease_timer.cancel()
+        self.lease_timer = asyncio.get_running_loop().call_later(
+            LEASE_SECONDS, _worker_lost, self.id
+        )
 
 
 _jobs: dict[str, _Job] = {}
@@ -113,27 +123,30 @@ async def request_films(username: str) -> list[dict] | None:
     finally:
         job.waiters -= 1
         if not job.waiters and _jobs.get(username) is job:
-            if job.ack_timer:
-                job.ack_timer.cancel()
-                _missed_ack(job.id)
+            if job.claimed:
+                _worker_lost(job.id)
             else:
                 del _jobs[username]
 
 
-def _missed_ack(job_id: str):
-    # If a sleeping worker never received the long-poll response, there is
-    # no other consumer to handle queued usernames. Release all callers.
+def _worker_lost(job_id: str):
+    # A single worker consumes the queue. Release all waiters if it disappears.
     global _last_contact
-    if not any(job.id == job_id and job.ack_timer for job in _jobs.values()):
+    if not any(job.id == job_id and job.claimed for job in _jobs.values()):
         return
     _last_contact = float("-inf")
     for job in _jobs.values():
+        if job.ack_timer:
+            job.ack_timer.cancel()
+        if job.lease_timer:
+            job.lease_timer.cancel()
         job.result.set_result(None)
     _jobs.clear()
 
 
 @router.post("/claim")
-async def claim(response: Response, x_worker_ack: str = Header(default="")):
+async def claim(response: Response, x_worker_ack: str = Header(default=""),
+                x_worker_lease: str = Header(default="")):
     global _listener, _last_contact, _reconnecting
     if _listener is not None or any(job.claimed for job in _jobs.values()):
         raise HTTPException(409, "Worker already active")
@@ -158,8 +171,11 @@ async def claim(response: Response, x_worker_ack: str = Header(default="")):
             payload = {"id": job.id, "username": username}
             # During rollout, older workers can still submit results directly.
             if x_worker_ack == "1":
-                job.ack_timer = loop.call_later(ACK_SECONDS, _missed_ack, job.id)
+                job.ack_timer = loop.call_later(ACK_SECONDS, _worker_lost, job.id)
                 payload["ack_required"] = True
+                if x_worker_lease == "1":
+                    job.use_lease = True
+                    payload["lease_required"] = True
             return payload
     return Response(status_code=204)
 
@@ -171,8 +187,20 @@ async def acknowledge(payload: JobID):
         if job.id == payload.id and job.ack_timer and job.deadline > now:
             job.ack_timer.cancel()
             job.ack_timer = None
+            if job.use_lease:
+                job.renew()
             return Response(status_code=204)
     raise HTTPException(409, "Expired or unknown acknowledgement")
+
+
+@router.post("/renew")
+async def renew(payload: JobID):
+    now = asyncio.get_running_loop().time()
+    for job in _jobs.values():
+        if job.id == payload.id and job.lease_timer and job.deadline > now:
+            job.renew()
+            return Response(status_code=204)
+    raise HTTPException(409, "Expired or unknown lease")
 
 
 @router.post("/result")
@@ -181,6 +209,8 @@ async def result(payload: WorkerResult):
     now = asyncio.get_running_loop().time()
     for username, job in _jobs.items():
         if job.claimed and job.ack_timer is None and job.id == payload.id and job.deadline > now:
+            if job.lease_timer:
+                job.lease_timer.cancel()
             _last_contact = now
             del _jobs[username]
             job.result.set_result([

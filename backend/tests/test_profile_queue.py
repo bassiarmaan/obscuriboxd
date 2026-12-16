@@ -42,7 +42,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_offline_and_invalid_token(self):
         self.assertIsNone(await q.request_films("user"))
-        for url in ("/worker/claim", "/worker/result", "/worker/ack"):
+        for url in ("/worker/claim", "/worker/result", "/worker/ack", "/worker/renew"):
             for value in ("", "Bearer invalid"):
                 r = await self.client.post(url, headers={"Authorization": value}, json={})
                 self.assertEqual(r.status_code, 401)
@@ -141,3 +141,35 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(.08)
             self.assertEqual((await self.client.post("/worker/result", json=payload)).status_code, 200)
             self.assertEqual((await waiter)[0]["slug"], FILM["slug"])
+
+    async def test_lease_expiry_after_ack_releases_queue(self):
+        self.client.headers.update({"X-Worker-Ack": "1", "X-Worker-Lease": "1"})
+        with patch.object(q, "LEASE_SECONDS", .04):
+            listener = await self.listener()
+            a = asyncio.create_task(q.request_films("first"))
+            claim = (await listener).json()
+            self.assertTrue(claim["lease_required"])
+            job = {"id": claim["id"]}
+            self.assertEqual((await self.client.post("/worker/renew", json=job)).status_code, 409)
+            self.assertEqual((await self.client.post("/worker/ack", json=job)).status_code, 204)
+            b = asyncio.create_task(q.request_films("second"))
+            self.assertEqual(await asyncio.wait_for(asyncio.gather(a, b), .3), [None, None])
+            self.assertEqual((await self.client.post("/worker/renew", json=job)).status_code, 409)
+            self.assertEqual((await self.client.post("/worker/result", json=dict(job, films=[FILM]))).status_code, 409)
+            with patch.object(q, "CLAIM_SECONDS", .01):
+                self.assertEqual((await self.client.post("/worker/claim")).status_code, 204)
+
+    async def test_renewal_keeps_acknowledged_job_alive(self):
+        self.client.headers.update({"X-Worker-Ack": "1", "X-Worker-Lease": "1"})
+        with patch.object(q, "LEASE_SECONDS", .1):
+            listener = await self.listener()
+            task = asyncio.create_task(q.request_films("first"))
+            job = {"id": (await listener).json()["id"]}
+            self.assertEqual((await self.client.post("/worker/ack", json=job)).status_code, 204)
+            await asyncio.sleep(.06)
+            self.assertEqual((await self.client.post("/worker/renew", json=job)).status_code, 204)
+            await asyncio.sleep(.06)
+            payload = dict(job, films=[FILM])
+            self.assertEqual((await self.client.post("/worker/result", json=payload)).status_code, 200)
+            self.assertEqual((await task)[0]["slug"], FILM["slug"])
+            self.assertEqual((await self.client.post("/worker/renew", json=job)).status_code, 409)

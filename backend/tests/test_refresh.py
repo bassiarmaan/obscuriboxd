@@ -66,7 +66,7 @@ class WeeklyRefresh(unittest.IsolatedAsyncioTestCase):
             INSERT INTO films(letterboxd_slug, title, year, updated_at) VALUES (?,?,?,?)
         """, [(str(i), str(i), 2025, '2025-02-01') for i in range(4)]
             + [('old','Old',1980,'2001-01-01')])
-        selected = refresh.select_updates(self.db, 2025)
+        selected = refresh.select_updates(self.db, 2025, limit=5)
         self.assertEqual(len(selected), 5)
         self.assertIn("old", selected)
 
@@ -80,11 +80,27 @@ class WeeklyRefresh(unittest.IsolatedAsyncioTestCase):
     def test_small_recent_cohort_after_year_rollover(self):
         self.db.execute("UPDATE films SET updated_at='2001-01-01'")
         self.db.execute("INSERT INTO films(letterboxd_slug, title, year) VALUES ('b','New',2026)")
-        self.assertEqual(refresh.select_updates(self.db, 2026), ["a"])
+        self.assertEqual(refresh.select_updates(self.db, 2026), ["b", "a"])
         self.assertEqual(refresh.select_updates(self.db, 2027), ["a"])
         self.db.execute("UPDATE films SET updated_at=CURRENT_TIMESTAMP")
         self.assertEqual(refresh.select_updates(self.db, 2026), ["b"])
         self.assertEqual(refresh.select_updates(self.db, 2027), [])
+
+    def test_weekly_rotation_covers_both_cohorts_within_a_fixed_budget(self):
+        self.db.execute("DELETE FROM films")
+        self.db.executemany("""
+            INSERT INTO films(letterboxd_slug, title, year, updated_at)
+            VALUES (?, 'Example', ?, '2001-01-01')
+        """, [(str(i), 2026 if i < 6 else 1980) for i in range(18)])
+        seen = set()
+        for week in range(3):
+            selected = refresh.select_updates(self.db, 2026, limit=6)
+            self.assertEqual(len(set(selected)), 6)
+            self.assertFalse(seen.intersection(selected))
+            self.db.executemany("UPDATE films SET updated_at=CURRENT_TIMESTAMP WHERE letterboxd_slug=?",
+                                [(slug,) for slug in selected])
+            seen.update(selected)
+        self.assertEqual(len(seen), 18)
 
     async def test_tail_failure_does_not_block_healthy_refresh(self):
         self.db.executemany("""

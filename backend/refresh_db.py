@@ -17,28 +17,26 @@ from database import get_db_path
 from scraper import enrich_with_letterboxd_stats, get_popular_film_slugs
 
 
-def select_updates(db, min_year):
-    """Reserve 20% of the existing recent-film budget for the oldest stale films."""
-    recent = [r[0] for r in db.execute(
-        "SELECT letterboxd_slug FROM films WHERE year >= ? ORDER BY updated_at, id",
-        (min_year,),
+# The last production runs refreshed 896 existing films weekly. Keep that
+# ceiling across the January rollover when the recent cohort gets much smaller.
+WEEKLY_LIMIT = 896
+
+
+def select_updates(db, min_year, limit=WEEKLY_LIMIT):
+    """Give recent releases a third of the slots and rotate the oldest counts."""
+    recent = [row[0] for row in db.execute(
+        """SELECT letterboxd_slug FROM films WHERE year >= ?
+           ORDER BY updated_at, id LIMIT ?""",
+        (min_year, limit),
     )]
-    # At a year boundary a very small recent cohort can leave no room for
-    # rotation. Give the oldest eligible film one slot, even with no releases.
-    if len(recent) < 2:
-        return [row[0] for row in db.execute("""
-            SELECT letterboxd_slug FROM films
-            WHERE year >= ? OR updated_at IS NULL OR updated_at < datetime('now', '-30 days')
-            ORDER BY updated_at, id LIMIT 1
-        """, (min_year,))]
-    stale = [r[0] for r in db.execute(
+    reserve = min(len(recent), limit // 3)
+    stale = [row[0] for row in db.execute(
         """SELECT letterboxd_slug FROM films WHERE (year < ? OR year IS NULL)
            AND (updated_at IS NULL OR updated_at < datetime('now', '-30 days'))
            ORDER BY updated_at, id LIMIT ?""",
-        (min_year, max(1, len(recent) // 5)),
+        (min_year, limit - reserve),
     )]
-    print(f"Refreshing {len(recent) - len(stale)} recent and {len(stale)} older films.")
-    return recent[:len(recent) - len(stale)] + stale
+    return recent[:limit - len(stale)] + stale
 
 
 def save_verified(db, film, new):

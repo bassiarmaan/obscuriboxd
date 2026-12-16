@@ -58,7 +58,7 @@ class WorkerTest(unittest.TestCase):
         self.claim.status_code = 204
         worker.process_one(self.session)
         self.session.post.assert_called_once_with(
-            worker.BASE + "/claim", headers={"X-Worker-Ack": "1"}, timeout=35, allow_redirects=False
+            worker.BASE + "/claim", headers={"X-Worker-Ack": "1", "X-Worker-Lease": "1"}, timeout=35, allow_redirects=False
         )
 
     def test_acknowledge_before_fetch(self):
@@ -84,6 +84,51 @@ class WorkerTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             worker.process_one(self.session)
         self.fetch.assert_not_awaited()
+
+
+    def test_stale_claim_is_idle(self):
+        self.claim.status_code = 409
+        worker.process_one(self.session)
+        self.fetch.assert_not_awaited()
+
+    def test_bad_payload_releases_job(self):
+        self.session.post.side_effect = [self.claim, Mock(status_code=422), Mock(status_code=200)]
+        self.fetch.return_value = ([{"slug": "a"}], "full_scrape")
+        self.assertEqual(self.result(), {"id": "abc-123", "films": []})
+        self.fetch.assert_awaited_once()
+
+    def test_expired_lease_cancels_scrape(self):
+        import asyncio
+        cancelled = []
+
+        async def waiting(*args, **kwargs):
+            try:
+                await asyncio.sleep(5)
+            finally:
+                cancelled.append(True)
+
+        self.fetch.side_effect = waiting
+        self.claim.json.return_value.update(ack_required=True, lease_required=True)
+        self.session.post.side_effect = [
+            self.claim, Mock(status_code=204), Mock(status_code=409), Mock(status_code=409)
+        ]
+        with patch.object(worker, "RENEW_INTERVAL", .01):
+            self.assertEqual(self.result()["films"], [])
+        self.assertEqual(self.session.post.call_args_list[2].args, (worker.BASE + "/renew",))
+        self.assertEqual(cancelled, [True])
+
+
+    def test_failure_log_omits_sensitive_data(self):
+        self.fetch.side_effect = ValueError("abc-123 film_fan private-token")
+        with self.assertLogs(worker._log, level="WARNING") as logs:
+            self.result()
+            worker.failure("result-rejected", 422)
+        self.assertEqual([r.getMessage() for r in logs.records],
+                         ["profile-error", "result-rejected HTTP 422"])
+
+    def test_failure_log_is_optional(self):
+        with patch.object(worker.Path, "mkdir", side_effect=OSError):
+            worker.configure_failure_log()
 
 
 class CountsTest(unittest.IsolatedAsyncioTestCase):

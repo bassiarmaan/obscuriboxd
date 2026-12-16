@@ -2,6 +2,8 @@
 
 import asyncio
 from contextlib import closing, redirect_stderr, redirect_stdout
+import logging
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 import re
 import sqlite3
@@ -23,6 +25,32 @@ FIELDS = ("title", "year", "slug", "user_rating")
 _counts: dict[str, tuple[float, int]] = {}
 MAX_LOOKUPS = 24
 CACHE_LIMIT = 4096
+RENEW_INTERVAL = 6
+
+
+_log = logging.getLogger("profile-worker")
+_log.propagate = False
+_log.addHandler(logging.NullHandler())
+
+
+def configure_failure_log():
+    path = Path(__file__).with_name("logs") / "profile-worker.log"
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        handler = RotatingFileHandler(path, maxBytes=128 * 1024, backupCount=1)
+    except OSError:
+        return
+    handler.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
+    _log.addHandler(handler)
+
+
+def failure(event, status=None):
+    # The event is always a fixed label. Never log a URL, error string,
+    # traceback, request, payload, credential or server response body.
+    if type(status) is int and 100 <= status <= 599:
+        _log.warning("%s HTTP %d", event, status)
+    else:
+        _log.warning("%s", event)
 
 
 def known_slugs(slugs):
@@ -70,6 +98,7 @@ async def fill_missing_counts(films):
             except Exception as exc:
                 if "404 Not Found" in str(exc):
                     continue
+                failure("counts-unavailable")
                 return
             count = parse_stats_html(html).get("letterboxd_watches")
             if count is None:
@@ -99,22 +128,48 @@ async def profile(username):
                 try:
                     await asyncio.wait_for(fill_missing_counts(result), timeout=budget)
                 except (asyncio.TimeoutError, sqlite3.Error, ValueError):
-                    # Stats are optional. Keep completed lookups and the entire film list.
-                    pass
+                    failure("counts-incomplete")
             return result
+        failure("profile-partial")
+    except asyncio.TimeoutError:
+        failure("profile-timeout")
     except Exception:
-        # Never send upstream errors or a partial history to the caller.
-        pass
+        failure("profile-error")
     return []
+
+
+async def leased_profile(session, job):
+    # Only this coroutine uses the authenticated session during the scrape.
+    # Joining each short POST before returning avoids concurrent session use.
+    task = asyncio.create_task(profile(job.get("username")))
+    try:
+        while not task.done():
+            done, _ = await asyncio.wait({task}, timeout=RENEW_INTERVAL)
+            if done:
+                break
+            response = await asyncio.to_thread(
+                session.post, f"{BASE}/renew", json={"id": job["id"]},
+                timeout=3, allow_redirects=False,
+            )
+            if response.status_code != 204:
+                failure("renew-rejected", response.status_code)
+                return []
+        return await task
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
 
 def process_one(session):
     claim = session.post(
-        f"{BASE}/claim", headers={"X-Worker-Ack": "1"}, timeout=35, allow_redirects=False
+        f"{BASE}/claim", headers={"X-Worker-Ack": "1", "X-Worker-Lease": "1"}, timeout=35, allow_redirects=False
     )
-    if claim.status_code == 204:
+    # A stale in-flight claim is temporary. Poll normally after 409.
+    if claim.status_code in (204, 409):
         return
     if claim.status_code != 200:
+        failure("claim-rejected", claim.status_code)
         raise RuntimeError("Claim rejected")
     job = claim.json()
     job_id = job["id"]
@@ -125,17 +180,39 @@ def process_one(session):
             f"{BASE}/ack", json={"id": job_id}, timeout=4, allow_redirects=False
         )
         if ack.status_code != 204:
+            failure("ack-rejected", ack.status_code)
             raise RuntimeError("Acknowledgement rejected")
-    films = asyncio.run(profile(job.get("username")))
+    try:
+        if job.get("lease_required"):
+            films = asyncio.run(leased_profile(session, job))
+        else:
+            films = asyncio.run(profile(job.get("username")))
+        if films:
+            response = session.post(
+                f"{BASE}/result", json={"id": job_id, "films": films},
+                timeout=8, allow_redirects=False,
+            )
+            if response.status_code in (200, 204):
+                return
+            failure("result-rejected", response.status_code)
+            if response.status_code == 409:
+                return
+    except (requests.RequestException, ValueError, TypeError):
+        failure("result-or-renew-error")
+
+    # Release an unusable payload immediately. A lost successful response
+    # cannot be overwritten: the API rejects all replayed results.
     response = session.post(
-        f"{BASE}/result", json={"id": job_id, "films": films},
-        timeout=15, allow_redirects=False,
+        f"{BASE}/result", json={"id": job_id, "films": []},
+        timeout=4, allow_redirects=False,
     )
-    if response.status_code not in (200, 204):
+    if response.status_code not in (200, 204, 409):
+        failure("release-rejected", response.status_code)
         raise RuntimeError("Result rejected")
 
 
 def main():
+    configure_failure_log()
     with requests.Session() as session:
         session.trust_env = False
         delay = 1
@@ -148,6 +225,7 @@ def main():
                 process_one(session)
                 delay = 1
             except Exception:
+                failure("poll-error")
                 delay = min(60, delay * 2)
             time.sleep(delay)
 
