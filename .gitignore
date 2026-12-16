@@ -52,3 +52,6 @@ backend/films_complete.db
 
 
 
+
+# Local credential for the outbound profile worker
+backend/.worker-token

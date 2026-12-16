@@ -234,7 +234,7 @@ async def get_user_film_list(username: str, *, interactive: bool = False) -> tup
     # One shared curl_cffi session for the whole pagination run so Cloudflare cookies
     # and the TLS fingerprint stay consistent across pages.
     managed = bool(os.getenv("SCRAPINGBEE_API_KEY") or os.getenv("ZENROWS_API_KEY"))
-    async with LetterboxdClient(warm=True, warm_timeout=3 if interactive else 20) as client:
+    async with LetterboxdClient(warm=True, warm_timeout=3 if interactive else 20, interactive=interactive) as client:
         while True:
             url = f"https://letterboxd.com/{username}/films/page/{page}/"
             print(f"📡 Fetching page {page} for user '{username}'...")
@@ -401,10 +401,16 @@ async def get_user_films(username: str) -> list[dict]:
     """
     films, data_source = await get_user_film_list(username, interactive=True)
 
-    # Check database first for existing films
+    return enrich_from_catalogue(films, data_source)
+
+
+def enrich_from_catalogue(films: list[dict], data_source: str) -> list[dict]:
+    """Use identical watch counts for locally and remotely collected profiles."""
     slugs = [f.get('slug') for f in films if f.get('slug')]
     print(f"🔍 Looking up {len(slugs)} film slugs in database...")
-    db_films = get_films_by_slugs(slugs)
+    db_films = {}
+    for start in range(0, len(slugs), 900):
+        db_films.update(get_films_by_slugs(slugs[start:start + 900]))
     print(f"   Found {len(db_films)} films in database")
     
     # DB-only enrichment: watch counts and film metadata come entirely from our
@@ -425,12 +431,12 @@ async def get_user_films(username: str) -> list[dict]:
         if slug and slug in db_films:
             # Film exists in database - use DB data but keep the user's own rating.
             db_film = db_films[slug]
-            film.update({k: v for k, v in db_film.items() if k != 'user_rating'})
+            film = {**film, **{k: v for k, v in db_film.items() if k != 'user_rating'}}
             from_db_count += 1
         else:
             # Not in our precomputed DB -> treat as obscure.
             if film.get('letterboxd_watches') is None:
-                film['letterboxd_watches'] = DEFAULT_OBSCURE_WATCHES
+                film = {**film, 'letterboxd_watches': DEFAULT_OBSCURE_WATCHES}
             missing_count += 1
         enriched_films.append(film)
 
@@ -867,9 +873,11 @@ class LetterboxdClient:
     Creating a fresh TLS session per page is a common trigger for mid-pagination blocks.
     """
 
-    def __init__(self, warm: bool = True, warm_timeout: int = 20):
+    def __init__(self, warm: bool = True, warm_timeout: int = 20, *, interactive: bool = False):
         self.warm_timeout = warm_timeout
-        self.profile = random.choice(IMPERSONATE_PROFILES)
+        # Live requests use the library's stable default instead of randomly
+        # choosing legacy client versions from the offline refresh job.
+        self.profile = "chrome" if interactive else random.choice(IMPERSONATE_PROFILES)
         self.warm = warm
         self._session = None
 
@@ -1085,7 +1093,7 @@ def parse_films_page(html: str, *, soup: BeautifulSoup | None = None) -> list[di
         film_components = soup.select('li img[alt^="Poster for"]')
     
     for component in film_components:
-        item_name = ''
+        item_name = component.get('data-item-name') or component.get('data-film-name') or ''
         slug = ''
         film_id = ''
         

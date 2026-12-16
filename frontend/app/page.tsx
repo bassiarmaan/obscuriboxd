@@ -59,20 +59,26 @@ export default function Home() {
 
       if (!response.ok) {
         const errorData = await response.json().catch(() => ({}))
-        throw new Error(typeof errorData.detail === 'string' ? errorData.detail : 'Profile lookup failed. Try again or import your Letterboxd export.')
+        throw new Error(typeof errorData?.detail === 'string' ? errorData.detail : 'Profile lookup failed. Try again or import your Letterboxd export.')
       }
 
       const data = await response.json()
       
-      // Mark loading as complete to animate progress to 100%
+      if (!data || !Number.isFinite(data.obscurity_score) || !Number.isInteger(data.total_films)) {
+        throw new Error('The profile response was incomplete. Try again or import your Letterboxd export.')
+      }
       setIsLoadingComplete(true)
       
-      // Small delay to let progress bar reach 100% before showing results
+      // Let the completion animation finish before switching views.
       await new Promise(resolve => setTimeout(resolve, 500))
       
       setResults(data)
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Something went wrong')
+      if (err instanceof TypeError || err instanceof SyntaxError) {
+        setError('Unable to load your profile. Check your connection, try again or import your Letterboxd export.')
+      } else {
+        setError(err instanceof Error ? err.message : 'Profile lookup failed. Please try again.')
+      }
     } finally {
       setIsLoading(false)
       setIsLoadingComplete(false)
@@ -140,7 +146,7 @@ export default function Home() {
                   How <span className="text-lb-green">obscure</span> is your film taste?
                 </h1>
                 <p className="text-lb-text text-lg">
-                  Enter your Letterboxd username to find out.
+                  Enter your Letterboxd username or paste a profile link.
                 </p>
               </motion.div>
 
@@ -161,6 +167,7 @@ export default function Home() {
                     initial={{ opacity: 0, y: 10 }}
                     animate={{ opacity: 1, y: 0 }}
                     exit={{ opacity: 0 }}
+                    role="alert"
                     className="mt-6 p-4 rounded-lg bg-red-500/10 border border-red-500/30 text-red-400 text-sm"
                   >
                     {error}

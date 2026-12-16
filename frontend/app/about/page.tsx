@@ -9,12 +9,12 @@ const faqs = [
     answer: 'Your score is based on the popularity of films you\'ve watched on Letterboxd. Films with fewer watches contribute more to your score.',
   },
   {
-    question: 'Why do I need a public profile?',
-    answer: 'We need to access your watched films list. You can temporarily make it public for the analysis.',
+    question: 'Do I need a public profile?',
+    answer: 'Username searches require a public profile. If yours is private, you can import your Letterboxd export instead.',
   },
   {
-    question: 'Is my data stored?',
-    answer: 'No. The analysis is performed in real-time and discarded after you close the page.',
+    question: 'How does a username lookup work?',
+    answer: 'Our server or the site operator’s Mac uses the username to read public films and ratings. You never need to share your login. If we only get part of your history, we label the score as partial.',
   },
   {
     question: 'Can I share my results?',
@@ -79,7 +79,7 @@ export default function AboutPage() {
                 Obscuriboxd analyzes your Letterboxd profile to reveal how obscure your film taste is.
               </p>
               <p>
-                Enter your username to get an obscurity score, genre breakdown, and discover patterns in your viewing habits.
+                Enter a username, paste a profile link or import a Letterboxd export to see your score and genre breakdown.
               </p>
             </div>
           </motion.section>

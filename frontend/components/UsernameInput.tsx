@@ -1,6 +1,7 @@
 'use client'
 
 import { useState } from 'react'
+import { normalizeUsername } from '@/lib/username'
 import { motion } from 'framer-motion'
 
 type Props = {
@@ -10,13 +11,14 @@ type Props = {
 
 export default function UsernameInput({ onSubmit, disabled }: Props) {
   const [username, setUsername] = useState('')
+  const [invalid, setInvalid] = useState(false)
   const [isFocused, setIsFocused] = useState(false)
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault()
-    if (username.trim()) {
-      onSubmit(username.trim())
-    }
+    const handle = normalizeUsername(username)
+    setInvalid(!handle)
+    if (handle) onSubmit(handle)
   }
 
   return (
@@ -40,12 +42,17 @@ export default function UsernameInput({ onSubmit, disabled }: Props) {
           <input
             type="text"
             value={username}
-            onChange={(e) => setUsername(e.target.value)}
+            onChange={(e) => {
+              setUsername(e.target.value)
+              setInvalid(false)
+            }}
+            aria-label="Letterboxd username or profile link"
+            aria-invalid={invalid}
             onFocus={() => setIsFocused(true)}
             onBlur={() => setIsFocused(false)}
             placeholder="username"
             disabled={disabled}
-            className="flex-1 px-4 py-3 bg-transparent text-lb-white placeholder:text-lb-text/50 focus:outline-none disabled:opacity-50 font-body"
+            className="min-w-0 flex-1 px-4 py-3 bg-transparent text-lb-white placeholder:text-lb-text/50 focus:outline-none disabled:opacity-50 font-body"
             autoComplete="off"
             spellCheck="false"
           />
@@ -65,9 +72,14 @@ export default function UsernameInput({ onSubmit, disabled }: Props) {
         </div>
       </div>
       
-      {/* Helper text */}
-      <p className="mt-3 text-lb-text/60 text-xs text-center">
-        Your profile must be public
+      {invalid && (
+        <p role="alert" className="mt-3 text-sm text-red-400">
+          Enter a username like @armbot or a profile link like letterboxd.com/armbot/.
+        </p>
+      )}
+      <p className="mt-3 text-lb-text text-xs text-center">
+        For public profiles, the site operator’s Mac may process your username.
+        No login or files required.
       </p>
     </form>
   )

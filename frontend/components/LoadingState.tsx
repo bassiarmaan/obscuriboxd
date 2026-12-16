@@ -1,93 +1,16 @@
 'use client'
 
-import { motion, AnimatePresence } from 'framer-motion'
-import { useEffect, useState, useRef } from 'react'
+import { motion } from 'framer-motion'
+import { useEffect, useState } from 'react'
 
-const messages = [
-  'Connecting to Letterboxd...',
-  'Scanning your film diary...',
-  'Analyzing your taste...',
-  'Crunching the numbers...',
-  'Almost there...',
-]
-
-type Props = {
-  isComplete?: boolean
-}
-
-export default function LoadingState({ isComplete = false }: Props) {
-  const [messageIndex, setMessageIndex] = useState(0)
-  const [progress, setProgress] = useState(0)
-  const startTime = useRef(Date.now())
-  const progressRef = useRef(0)
+export default function LoadingState({ isComplete = false }: { isComplete?: boolean }) {
+  const [seconds, setSeconds] = useState(0)
 
   useEffect(() => {
-    // Realistic progress simulation based on typical processing times
-    // Phase 1 (0-30%): Scraping Letterboxd - slower start
-    // Phase 2 (30-70%): TMDb enrichment - faster middle
-    // Phase 3 (70-95%): Calculations - slower end
-    // Phase 4 (95-100%): Final processing - only when complete
-    
-    const updateProgress = () => {
-      if (isComplete) {
-        // When complete, quickly animate to 100%
-        if (progressRef.current < 100) {
-          progressRef.current = Math.min(100, progressRef.current + 2)
-          setProgress(progressRef.current)
-        }
-        return
-      }
-
-      const elapsed = Date.now() - startTime.current
-      const elapsedSeconds = elapsed / 1000
-
-      // Realistic progress curve based on time
-      let targetProgress = 0
-      
-      if (elapsedSeconds < 5) {
-        // First 5 seconds: 0-25% (scraping phase)
-        targetProgress = (elapsedSeconds / 5) * 25
-      } else if (elapsedSeconds < 15) {
-        // Next 10 seconds: 25-65% (TMDb enrichment phase)
-        targetProgress = 25 + ((elapsedSeconds - 5) / 10) * 40
-      } else if (elapsedSeconds < 30) {
-        // Next 15 seconds: 65-90% (calculation phase)
-        targetProgress = 65 + ((elapsedSeconds - 15) / 15) * 25
-      } else {
-        // After 30 seconds: 90-95% (slow crawl)
-        targetProgress = Math.min(95, 90 + ((elapsedSeconds - 30) / 10) * 5)
-      }
-
-      // Smooth progress updates
-      if (targetProgress > progressRef.current) {
-        const increment = Math.min(1, (targetProgress - progressRef.current) * 0.3)
-        progressRef.current = Math.min(targetProgress, progressRef.current + increment)
-        setProgress(Math.round(progressRef.current))
-      }
-    }
-
-    const progressInterval = setInterval(updateProgress, 200) // Update more frequently for smoother progress
-
-    // Update messages based on progress
-    const messageInterval = setInterval(() => {
-      if (progressRef.current < 25) {
-        setMessageIndex(0)
-      } else if (progressRef.current < 50) {
-        setMessageIndex(1)
-      } else if (progressRef.current < 75) {
-        setMessageIndex(2)
-      } else if (progressRef.current < 95) {
-        setMessageIndex(3)
-      } else {
-        setMessageIndex(4)
-      }
-    }, 1000)
-
-    return () => {
-      clearInterval(progressInterval)
-      clearInterval(messageInterval)
-    }
-  }, [isComplete])
+    const start = Date.now()
+    const timer = setInterval(() => setSeconds(Math.floor((Date.now() - start) / 1000)), 1000)
+    return () => clearInterval(timer)
+  }, [])
 
   return (
     <div className="flex flex-col items-center justify-center py-20 px-4">
@@ -179,10 +102,10 @@ export default function LoadingState({ isComplete = false }: Props) {
             stroke="url(#progressGradient)"
             strokeWidth="3"
             strokeLinecap="round"
-            strokeDasharray={578}
+            strokeDasharray={isComplete ? '578 0' : '174 404'}
             initial={{ strokeDashoffset: 578 }}
-            animate={{ strokeDashoffset: 578 - (578 * progress) / 100 }}
-            transition={{ duration: 0.5 }}
+            animate={{ strokeDashoffset: 0 }}
+            transition={{ duration: 2, repeat: Infinity, ease: 'linear' }}
             style={{ filter: 'drop-shadow(0 0 6px rgba(0, 224, 84, 0.5))' }}
           />
           <defs>
@@ -195,35 +118,14 @@ export default function LoadingState({ isComplete = false }: Props) {
         </svg>
       </div>
 
-      {/* Progress percentage - fixed: no key prop causing duplicates */}
       <div className="text-4xl font-bold text-lb-white font-mono mb-4">
-        {progress}%
+        {Math.floor(seconds / 60)}:{String(seconds % 60).padStart(2, '0')}
       </div>
-
-      {/* Message */}
-      <AnimatePresence mode="wait">
-        <motion.p
-          key={messageIndex}
-          initial={{ opacity: 0, y: 10 }}
-          animate={{ opacity: 1, y: 0 }}
-          exit={{ opacity: 0, y: -10 }}
-          className="text-lb-text text-center"
-        >
-          {messages[messageIndex]}
-        </motion.p>
-      </AnimatePresence>
-
-      {/* Film countdown style dots */}
-      <div className="flex gap-3 mt-8">
-        {messages.map((_, i) => (
-          <motion.div
-            key={i}
-            className={`w-2 h-2 rounded-full ${i <= messageIndex ? 'bg-lb-green' : 'bg-lb-border'}`}
-            animate={i === messageIndex ? { scale: [1, 1.3, 1] } : {}}
-            transition={{ duration: 0.5, repeat: i === messageIndex ? Infinity : 0 }}
-          />
-        ))}
-      </div>
+      <p role="status" className="text-lb-text text-center">
+        {isComplete ? 'Analysis complete' : seconds >= 15
+          ? 'Still waiting for your results. Large profiles can take a few minutes.'
+          : 'Looking up your public Letterboxd profile…'}
+      </p>
     </div>
   )
 }

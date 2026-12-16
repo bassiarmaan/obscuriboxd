@@ -1,0 +1,115 @@
+import asyncio
+import hashlib
+import unittest
+from unittest.mock import patch
+
+from fastapi import FastAPI
+from httpx import ASGITransport, AsyncClient
+import profile_queue as q
+
+
+FILM = {"title": "", "slug": "cinéma-test", "year": None, "user_rating": 4.5}
+
+
+class WorkerTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        app = FastAPI()
+        app.include_router(q.router)
+        self.client = AsyncClient(transport=ASGITransport(app=app), base_url="https://test",
+                                  headers={"Authorization": "Bearer test-credential"})
+        self.addAsyncCleanup(self.client.aclose)
+        digest = hashlib.sha256(b"test-credential").hexdigest().encode()
+        data = patch.object(q, "DIGEST_FILE")
+        data.start().read_bytes.return_value = digest
+        self.addCleanup(data.stop)
+        for key, value in [("JOB_SECONDS", 1), ("CLAIM_SECONDS", 1),
+                           ("_last_contact", float("-inf")), ("_reconnecting", None)]:
+            timer = patch.object(q, key, value)
+            timer.start()
+            self.addCleanup(timer.stop)
+
+    async def asyncTearDown(self):
+        self.assertFalse(q._jobs)
+        self.assertIsNone(q._listener)
+
+    async def listener(self):
+        task = asyncio.create_task(self.client.post("/worker/claim"))
+        for _ in range(100):
+            if q._listener is not None:
+                return task
+            await asyncio.sleep(.001)
+        self.fail("Listener unavailable")
+
+    async def test_offline_and_invalid_token(self):
+        self.assertIsNone(await q.request_films("user"))
+        for url in ("/worker/claim", "/worker/result"):
+            for value in ("", "Bearer invalid"):
+                r = await self.client.post(url, headers={"Authorization": value}, json={})
+                self.assertEqual(r.status_code, 401)
+
+    async def test_dedupe_and_replay(self):
+        listener = await self.listener()
+        for name in ("../", "x/films", "", "x"*41):
+            self.assertIsNone(await q.request_films(name))
+        a = asyncio.create_task(q.request_films("user_2"))
+        b = asyncio.create_task(q.request_films("user_2"))
+        claim = await listener
+        self.assertEqual(claim.json()["username"], "user_2")
+        self.assertEqual(claim.headers["cache-control"], "no-store")
+        self.assertEqual((await self.client.post("/worker/claim")).status_code, 409)
+        payload = {"id": claim.json()["id"], "films": [FILM]}
+        self.assertEqual((await self.client.post("/worker/result", json=payload)).status_code, 200)
+        first, second = await asyncio.gather(a, b)
+        self.assertEqual(first[0]["title"], "cinéma test")
+        first[0]["slug"] = "changed"
+        self.assertEqual(second[0]["slug"], FILM["slug"])
+        self.assertEqual((await self.client.post("/worker/result", json=payload)).status_code, 409)
+
+    async def test_waiter_cancel_and_bad_input(self):
+        listener = await self.listener()
+        a = asyncio.create_task(q.request_films("viewer"))
+        b = asyncio.create_task(q.request_films("viewer"))
+        job_id = (await listener).json()["id"]
+        a.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await a
+        for invalid in [[FILM, FILM], [dict(FILM, slug="https://bad")],
+                        [dict(FILM, user_rating=7)], [dict(FILM, extra="oops")]]:
+            reply = await self.client.post("/worker/result", json={"id": job_id, "films": invalid})
+            self.assertEqual(reply.status_code, 422)
+        await self.client.post("/worker/result", json={"id": job_id, "films": []})
+        self.assertIsNone(await b)
+
+    async def test_late_and_idle(self):
+        with patch.object(q, "CLAIM_SECONDS", .01):
+            self.assertEqual((await self.client.post("/worker/claim")).status_code, 204)
+        listener = await self.listener()
+        with patch.object(q, "JOB_SECONDS", .05):
+            task = asyncio.create_task(q.request_films("late"))
+            job = await listener
+            self.assertIsNone(await task)
+        payload = {"id": job.json()["id"], "films": []}
+        self.assertEqual((await self.client.post("/worker/result", json=payload)).status_code, 409)
+
+    async def test_bounded_fifo(self):
+        listener = await self.listener()
+        tasks = [asyncio.create_task(q.request_films(f"u{i}")) for i in range(q.MAX_JOBS + 1)]
+        for i in range(q.MAX_JOBS):
+            job = (await listener if i == 0 else await self.client.post("/worker/claim")).json()
+            self.assertEqual(job["username"], f"u{i}")
+            await self.client.post("/worker/result", json={"id": job["id"], "films": []})
+        self.assertEqual(await asyncio.gather(*tasks), [None] * len(tasks))
+
+    async def test_gap_after_idle_and_result(self):
+        with patch.object(q, "CLAIM_SECONDS", .01):
+            self.assertEqual((await self.client.post("/worker/claim")).status_code, 204)
+        for name in ("alice", "bob"):
+            request = asyncio.create_task(q.request_films(name))
+            await asyncio.sleep(.01)
+            self.assertFalse(request.done())
+            job = (await self.client.post("/worker/claim")).json()
+            self.assertEqual(job["username"], name)
+            await self.client.post("/worker/result", json={"id": job["id"], "films": [FILM]})
+            self.assertEqual((await request)[0]["slug"], FILM["slug"])
+        with patch.object(q, "RECONNECT_SECONDS", .03):
+            self.assertIsNone(await q.request_films("gone"))

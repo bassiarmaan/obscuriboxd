@@ -2,12 +2,15 @@ from fastapi import FastAPI, HTTPException, Response
 from film_import import ImportRequest, analyze_export
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
-from scraper import get_user_films
+from scraper import enrich_from_catalogue, get_user_films
+from profile_queue import router as profile_router, request_films
+import re
 from calculator import calculate_obscurity_stats
 from database import init_database, get_stats
 import os
 
 app = FastAPI(title="Obscuriboxd API", version="1.0.0")
+app.include_router(profile_router)
 DATA_SOURCE_MARKER = "_obscuriboxd_data_source"
 
 # CORS for frontend
@@ -208,12 +211,18 @@ async def analyze_user(request: AnalyzeRequest):
     if not username:
         raise HTTPException(status_code=400, detail="Username is required")
     
+    if not re.fullmatch(r"[a-z0-9_]{1,40}", username):
+        raise HTTPException(status_code=400, detail="Please enter a Letterboxd username.")
+
     try:
-        # Step 1: Scrape user's films from Letterboxd (includes watch counts, genres, director, countries)
-        print(f"🔄 Starting analysis for user: {username}")
-        films = await get_user_films(username)
-        print(f"✅ Got {len(films) if films else 0} films for user: {username}")
-        
+        # A connected helper handles live public profiles. When it is offline or
+        # can't complete a lookup, retain the server's existing lookup and RSS path.
+        raw = await request_films(username)
+        if raw:
+            films = enrich_from_catalogue(raw, "full_scrape")
+        else:
+            films = await get_user_films(username)
+
         if not films:
             raise HTTPException(
                 status_code=404, 

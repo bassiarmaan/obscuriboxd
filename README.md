@@ -136,3 +136,13 @@ This project is open source and available for personal use.
 ---
 
 **Made for film lovers, by film lovers.** 🎥
+
+### Public profile worker
+
+The single-process Render API can delegate public usernames to an authorized outbound worker running on the operator's Mac. It sends no user logins or import files. The worker returns a complete list of titles, years, film slugs and ratings. Render enriches these from its catalogue and calculates the score. Duplicate requests share a job, the queue holds up to five distinct profiles and expires jobs after 85 seconds. No results are cached. Keep one API process and one worker unless you replace the in-memory queue with a shared broker.
+
+The worker sends HTTPS long polls while the Mac is awake, which can keep the web service active. Sleep, network loss, excess traffic and upstream access restrictions can cause the API to fall back to its hosted lookup, a labeled partial result or the import option. The weekly catalogue refresh is independent.
+
+The LaunchAgent is named `com.obscuriboxd.profile-worker`. To pause it, run `launchctl bootout gui/$(id -u)/com.obscuriboxd.profile-worker`. To resume, run `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.obscuriboxd.profile-worker.plist`. Restart the worker after code updates with `launchctl kickstart -k gui/$(id -u)/com.obscuriboxd.profile-worker`. To disable it persistently, pause it and move its plist out of LaunchAgents.
+
+The worker reads backend/.worker-token (random 48-byte URL-safe token, mode 0600). The repository contains only the SHA-256 digest of the token text in backend/worker.sha256. To rotate, generate a fresh random secret on the worker, deploy only the new digest to the API, then restart the worker. Never add the secret to Git.
