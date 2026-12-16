@@ -3,6 +3,7 @@
 import { useState } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
 import UsernameInput from '@/components/UsernameInput'
+import ExportImport from '@/components/ExportImport'
 import Results from '@/components/Results'
 import LoadingState from '@/components/LoadingState'
 
@@ -57,8 +58,8 @@ export default function Home() {
       })
 
       if (!response.ok) {
-        const errorData = await response.json()
-        throw new Error(errorData.detail || 'Failed to analyze user')
+        const errorData = await response.json().catch(() => ({}))
+        throw new Error(typeof errorData.detail === 'string' ? errorData.detail : 'Profile lookup failed. Try again or import your Letterboxd export.')
       }
 
       const data = await response.json()
@@ -150,6 +151,7 @@ export default function Home() {
                 transition={{ delay: 0.2, duration: 0.5 }}
               >
                 <UsernameInput onSubmit={handleAnalyze} disabled={isLoading} />
+                <ExportImport onResult={setResults} expanded={!!error} />
               </motion.div>
 
               {/* Error message */}
@@ -211,7 +213,17 @@ export default function Home() {
               transition={{ duration: 0.4 }}
               className="w-full max-w-6xl"
             >
-              <Results data={results} />
+              {results.is_partial_data && (
+                <div role="status" className="mb-6 rounded-xl border border-amber-500/40 bg-amber-500/10 p-5 text-sm text-amber-200">
+                  <h2 className="mb-1 text-base font-bold">Partial score · {results.total_films.toLocaleString()} {results.total_films === 1 ? 'film' : 'films'}</h2>
+                  {results.data_note || 'Letterboxd did not return your full profile.'}
+                  <ExportImport onResult={setResults} expanded />
+                </div>
+              )}
+              {results.data_source === 'export' && (
+                <p role="status" className="mb-4 text-center text-sm text-lb-text">{results.data_note}</p>
+              )}
+              <Results key={results.data_source} data={results} />
             </motion.div>
           )}
         </AnimatePresence>

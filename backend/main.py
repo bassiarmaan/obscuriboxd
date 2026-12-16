@@ -1,4 +1,5 @@
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Response
+from film_import import ImportRequest, analyze_export
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from scraper import get_user_films
@@ -191,6 +192,12 @@ async def list_films(limit: int = 50, offset: int = 0):
         }
 
 
+@app.post("/analyze/import", response_model=AnalyzeResponse)
+def import_films(request: ImportRequest, response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    return analyze_export(request)
+
+
 @app.post("/analyze", response_model=AnalyzeResponse)
 async def analyze_user(request: AnalyzeRequest):
     """
@@ -233,8 +240,8 @@ async def analyze_user(request: AnalyzeRequest):
                 break
 
         data_notes = {
-            "rss_fallback": "Letterboxd blocked full profile scraping from this server, so only recent RSS films were analyzed.",
-            "partial_scrape": "Letterboxd blocked part-way through your profile, so only some of your films were analyzed.",
+            "rss_fallback": "The full profile was unavailable, so only recent RSS films were analyzed.",
+            "partial_scrape": "Only part of your Letterboxd profile loaded. This score uses the films we could retrieve.",
         }
         stats["data_source"] = data_source
         stats["is_partial_data"] = data_source != "full_scrape"

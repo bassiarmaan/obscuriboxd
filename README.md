@@ -50,6 +50,10 @@ Get a personalized score from 0-100 that measures how mainstream or obscure your
 3. **Obscurity Calculation**: Uses median watch counts to determine how obscure your taste is
 4. **Personalized Results**: Get your unique obscurity score and detailed breakdowns
 
+### When a profile is incomplete
+
+Letterboxd can limit profile requests from the hosted API. A partial result shows the number of films retrieved. To analyze a complete history, choose **Import your full Letterboxd history** on the homepage or above the partial score. Select your Letterboxd data export ZIP (includes ratings) or watched.csv. The browser extracts only film titles, years, slugs and ratings. The API matches short links by unique title and year and reports how many watch counts were estimated.
+
 ## 🛠️ Technologies
 
 ### Backend
@@ -81,6 +85,7 @@ Get a personalized score from 0-100 that measures how mainstream or obscure your
 
 ### API Endpoints
 - `POST /analyze` - Analyze a Letterboxd username and return obscurity stats
+- `POST /analyze/import` - Analyze parsed export rows without fetching profiles
 - `GET /stats` - Get database statistics
 - `GET /films` - List films in the database (with pagination)
 - `GET /health` - Health check endpoint

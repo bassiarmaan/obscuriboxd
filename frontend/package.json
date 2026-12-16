@@ -10,14 +10,17 @@
   },
   "dependencies": {
     "@vercel/analytics": "^1.6.1",
+    "fflate": "^0.8.4",
     "framer-motion": "^10.18.0",
     "next": "14.0.4",
+    "papaparse": "^5.7.2",
     "react": "^18",
     "react-dom": "^18",
     "recharts": "^2.10.3"
   },
   "devDependencies": {
     "@types/node": "^20",
+    "@types/papaparse": "^5.5.3",
     "@types/react": "^18",
     "@types/react-dom": "^18",
     "autoprefixer": "^10.0.1",

@@ -124,7 +124,7 @@ export default function ObscurityScore({ score, username }: Props) {
         {/* Score Details */}
         <div className="flex-1 text-center md:text-left">
           <p className="text-lb-text text-sm mb-2">
-            <span className="text-lb-green">@{username}</span>
+            <span className="text-lb-green">{username ? '@' + username : 'Your Letterboxd export'}</span>
           </p>
           
           <h2 className="font-display text-3xl md:text-4xl text-lb-white mb-3">

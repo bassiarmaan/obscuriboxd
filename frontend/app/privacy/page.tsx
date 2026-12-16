@@ -29,7 +29,7 @@ export default function PrivacyPage() {
             animate={{ opacity: 1, y: 0 }}
           >
             <h1 className="font-display text-3xl text-lb-white mb-2">Privacy Policy</h1>
-            <p className="text-lb-text text-sm mb-8">Last updated: December 2024</p>
+            <p className="text-lb-text text-sm mb-8">Last updated: December 2026</p>
 
             <div className="space-y-4">
               <Section title="Data We Access">
@@ -37,8 +37,9 @@ export default function PrivacyPage() {
                 <ul className="list-disc list-inside mt-2 space-y-1 text-lb-text">
                   <li>Your Letterboxd username</li>
                   <li>Your list of watched films</li>
-                  <li>Your film ratings (if public)</li>
+                  <li>Your film ratings (if public or included in your import)</li>
                 </ul>
+                <p className="mt-2">If you choose an export, your browser reads watched.csv and, when available, ratings.csv. Only film titles, years, slugs and ratings are sent for analysis. The archive stays on your device.</p>
               </Section>
 
               <Section title="Data Storage">

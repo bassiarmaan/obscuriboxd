@@ -210,7 +210,7 @@ async def _try_rss_fallback(username: str) -> list[dict] | None:
     return None
 
 
-async def get_user_film_list(username: str) -> tuple[list[dict], str]:
+async def get_user_film_list(username: str, *, interactive: bool = False) -> tuple[list[dict], str]:
     """
     Scrape the raw film list (slug, title, year, user rating) from a user's profile.
 
@@ -227,11 +227,14 @@ async def get_user_film_list(username: str) -> tuple[list[dict], str]:
     consecutive_empty_pages = 0
     max_empty_pages = 2  # Stop after 2 consecutive empty pages
     used_rss_fallback = False
-    blocked_mid_pagination = False
+    incomplete = False
+    seen = set()
+    expected_more = False
 
     # One shared curl_cffi session for the whole pagination run so Cloudflare cookies
     # and the TLS fingerprint stay consistent across pages.
-    async with LetterboxdClient(warm=True) as client:
+    managed = bool(os.getenv("SCRAPINGBEE_API_KEY") or os.getenv("ZENROWS_API_KEY"))
+    async with LetterboxdClient(warm=True, warm_timeout=3 if interactive else 20) as client:
         while True:
             url = f"https://letterboxd.com/{username}/films/page/{page}/"
             print(f"📡 Fetching page {page} for user '{username}'...")
@@ -240,10 +243,15 @@ async def get_user_film_list(username: str) -> tuple[list[dict], str]:
             last_error: Exception | None = None
 
             # Cool down + rotate profile before giving up on a blocked page.
-            for recovery in range(PAGE_RECOVERY_ATTEMPTS):
+            for recovery in range(1 if interactive else PAGE_RECOVERY_ATTEMPTS):
                 try:
-                    # Fewer per-attempt retries: page recovery owns the long cool-downs.
-                    html = await client.fetch(url, retries=3)
+                    if interactive:
+                        # Don't run the offline retry ladder for a live user.
+                        html = await asyncio.wait_for(
+                            client.fetch(url, retries=1, single_attempt=not managed), timeout=10
+                        )
+                    else:
+                        html = await client.fetch(url, retries=3)
                     if is_cloudflare_challenge(html):
                         raise Exception("CLOUDFLARE_BLOCKED: challenge page")
                     break
@@ -254,6 +262,9 @@ async def get_user_film_list(username: str) -> tuple[list[dict], str]:
 
                     if ("404" in error_msg or "Not Found" in error_msg) and page == 1 and not films:
                         raise Exception(f"User '{username}' not found on Letterboxd.")
+
+                    if interactive:
+                        break
 
                     if _is_cloudflare_block_error(error_msg) and recovery < PAGE_RECOVERY_ATTEMPTS - 1:
                         cooldown = BLOCK_COOLDOWN_BASE * (2 ** recovery) + random.random() * 2.0
@@ -271,13 +282,20 @@ async def get_user_film_list(username: str) -> tuple[list[dict], str]:
 
             if html is None:
                 error_msg = str(last_error) if last_error else "unknown error"
-                if _is_cloudflare_block_error(error_msg):
+                if _is_cloudflare_block_error(error_msg) or interactive:
                     if page == 1 and not films:
-                        rss_films = await _try_rss_fallback(username)
+                        try:
+                            rss_films = await asyncio.wait_for(
+                                _try_rss_fallback(username), timeout=8 if interactive else None
+                            )
+                        except asyncio.TimeoutError:
+                            rss_films = None
                         if rss_films:
                             films = rss_films
                             used_rss_fallback = True
                             break
+                        if last_error and not _is_cloudflare_block_error(error_msg):
+                            raise last_error
                         raise Exception(
                             "Cloudflare protection detected. Letterboxd is blocking automated requests. "
                             "This may be temporary. Please try again later or check if your IP is blocked."
@@ -287,7 +305,7 @@ async def get_user_film_list(username: str) -> tuple[list[dict], str]:
                             f"⚠️  Blocked on page {page} after retries, "
                             f"returning {len(films)} films collected so far (partial)"
                         )
-                        blocked_mid_pagination = True
+                        incomplete = True
                         break
                 if last_error:
                     raise last_error
@@ -305,18 +323,24 @@ async def get_user_film_list(username: str) -> tuple[list[dict], str]:
             if is_private:
                 if page == 1:
                     raise Exception(f"User '{username}' profile is private. Make sure the profile is public.")
+                incomplete = True
                 break
 
             if not html or len(html) < 100:
                 if page == 1:
                     raise Exception(f"Received empty or invalid response from Letterboxd for user '{username}'")
+                incomplete = True
                 break
 
             print(f"📊 Parsing films from page {page} (HTML length: {len(html)})...")
-            page_films = parse_films_page(html)
+            soup = BeautifulSoup(html, "lxml")
+            page_films = parse_films_page(html, soup=soup)
             print(f"   Found {len(page_films)} films on page {page}")
 
             if not page_films:
+                if interactive or expected_more:
+                    incomplete = True
+                    break
                 consecutive_empty_pages += 1
                 if consecutive_empty_pages >= max_empty_pages:
                     if page == 1:
@@ -331,7 +355,25 @@ async def get_user_film_list(username: str) -> tuple[list[dict], str]:
                 continue
 
             consecutive_empty_pages = 0
+            if interactive:
+                unique = [film for film in page_films if film["slug"] not in seen]
+                if len(unique) != len(page_films):
+                    incomplete = True
+                if not unique:
+                    break
+                seen.update(film["slug"] for film in unique)
+                page_films = unique
             films.extend(page_films)
+
+            # A request beyond the last page can itself fail or trigger rate limits.
+            pager = soup.select_one(".pagination")
+            if pager and pager.select_one(".paginate-disabled .next"):
+                break
+            expected_more = bool(pager and pager.select_one("a.next[href]"))
+            if interactive and not expected_more:
+                # Single-page profiles don't always have a pager.
+                incomplete |= bool(pager or page > 1 or len(page_films) >= 72)
+                break
             page += 1
 
             # Pace pagination — hammering pages is what triggers mid-scrape blocks.
@@ -342,7 +384,7 @@ async def get_user_film_list(username: str) -> tuple[list[dict], str]:
 
     if used_rss_fallback:
         data_source = "rss_fallback"
-    elif blocked_mid_pagination:
+    elif incomplete:
         data_source = "partial_scrape"
     else:
         data_source = "full_scrape"
@@ -357,7 +399,7 @@ async def get_user_films(username: str) -> list[dict]:
     Scrapes the user's film list live, then fills watch counts + metadata from the DB.
     Films not in the DB are treated as obscure via a default watch count.
     """
-    films, data_source = await get_user_film_list(username)
+    films, data_source = await get_user_film_list(username, interactive=True)
 
     # Check database first for existing films
     slugs = [f.get('slug') for f in films if f.get('slug')]
@@ -825,7 +867,8 @@ class LetterboxdClient:
     Creating a fresh TLS session per page is a common trigger for mid-pagination blocks.
     """
 
-    def __init__(self, warm: bool = True):
+    def __init__(self, warm: bool = True, warm_timeout: int = 20):
+        self.warm_timeout = warm_timeout
         self.profile = random.choice(IMPERSONATE_PROFILES)
         self.warm = warm
         self._session = None
@@ -856,7 +899,7 @@ class LetterboxdClient:
             await self._session.get(
                 "https://letterboxd.com/",
                 impersonate=self.profile,
-                timeout=20,
+                timeout=self.warm_timeout,
                 allow_redirects=True,
             )
             print(f"🍪 Session warmed with profile={self.profile}")
@@ -896,7 +939,7 @@ class LetterboxdClient:
             raise Exception("CLOUDFLARE_BLOCKED: challenge page")
         return html
 
-    async def fetch(self, url: str, retries: int = FETCH_RETRIES) -> str:
+    async def fetch(self, url: str, retries: int = FETCH_RETRIES, *, single_attempt: bool = False) -> str:
         """
         Fetch a URL with retries, then managed-scraper / aiohttp fallbacks.
 
@@ -905,6 +948,9 @@ class LetterboxdClient:
         """
         print(f"🌐 Attempting to fetch: {url}")
         last_error = "CLOUDFLARE_BLOCKED: 403 Forbidden"
+
+        if single_attempt and CURL_CFFI_AVAILABLE:
+            return await self._fetch_once(url)
 
         if CURL_CFFI_AVAILABLE:
             for attempt in range(retries):
@@ -933,7 +979,7 @@ class LetterboxdClient:
             if managed_html:
                 return managed_html
             print("   Falling back to aiohttp...")
-        else:
+        elif not single_attempt:
             print("⚠️  curl_cffi unavailable, trying managed scraper / aiohttp...")
             managed_html = await fetch_with_managed_scraper(url, get_headers())
             if managed_html:
@@ -946,6 +992,8 @@ class LetterboxdClient:
             async with session.get(url, headers=request_headers) as response:
                 if response.status == 404:
                     raise Exception("404 Not Found: User or page does not exist")
+                if single_attempt and response.status == 403:
+                    raise Exception("CLOUDFLARE_BLOCKED: 403 Forbidden")
                 if response.status != 200:
                     error_text = await response.text()
                     if response.status == 403:
@@ -959,6 +1007,8 @@ class LetterboxdClient:
                     )
                 html = await response.text()
                 if is_cloudflare_challenge(html):
+                    if single_attempt:
+                        raise Exception("CLOUDFLARE_BLOCKED: challenge page")
                     print("   🛡️ aiohttp returned Cloudflare challenge page")
                     managed_html = await fetch_with_managed_scraper(url, request_headers)
                     if managed_html:
@@ -1003,9 +1053,10 @@ async def fetch_with_cloudflare_bypass(url: str, headers: dict = None) -> str:
         return await client.fetch(url)
 
 
-def parse_films_page(html: str) -> list[dict]:
+def parse_films_page(html: str, *, soup: BeautifulSoup | None = None) -> list[dict]:
     """Parse a page of films from Letterboxd's current HTML structure."""
-    soup = BeautifulSoup(html, 'lxml')
+    if soup is None:
+        soup = BeautifulSoup(html, 'lxml')
     films = []
     seen_slugs = set()
     
