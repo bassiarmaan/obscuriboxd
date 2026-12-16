@@ -27,7 +27,6 @@ class FilmImportTests(unittest.TestCase):
             )
         self.client = TestClient(main.app)
 
-    @patch.dict(os.environ, {"DEFAULT_OBSCURE_WATCHES": "2000"})
     def test_import_matches_and_does_not_scrape(self):
         films = [
             {"title": "THE THING", "year": 1982, "slug": None, "user_rating": 4.5},
@@ -47,7 +46,10 @@ class FilmImportTests(unittest.TestCase):
         self.assertFalse(result["is_partial_data"])
         self.assertIn("2 of 5", result["data_note"])
         self.assertEqual(result["average_rating"], 4)
-        self.assertEqual(result["median_watches"], 2000)
+        self.assertEqual(result["median_watches"], 490000)
+        self.assertEqual(result["watch_count_coverage"], 2)
+        self.assertEqual(result["score_range"], [5, 100])
+        self.assertEqual(len(result["most_obscure_films"]), 2)
         self.assertEqual([f["watches"] for f in result["most_mainstream_films"]][:2], [900000, 80000])
 
     def test_invalid_inputs(self):

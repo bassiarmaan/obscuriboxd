@@ -41,6 +41,7 @@ class WorkerFilm(BaseModel):
     year: int | None = Field(ge=1800, le=2200)
     slug: str = Field(min_length=1, max_length=512, pattern=r"^[^/?#\s]+$")
     user_rating: float | None = Field(ge=0.5, le=5, multiple_of=0.5)
+    letterboxd_watches: int | None = Field(default=None, ge=0, le=10_000_000_000)
 
 
 class WorkerResult(BaseModel):
@@ -146,7 +147,7 @@ async def result(payload: WorkerResult):
             _last_contact = now
             del _jobs[username]
             job.result.set_result([
-                film.model_dump() | {"title": film.title or film.slug.replace("-", " ")}
+                film.model_dump(exclude_unset=True) | {"title": film.title or film.slug.replace("-", " ")}
                 for film in payload.films
             ])
             return {"ok": True}

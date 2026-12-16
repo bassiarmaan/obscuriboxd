@@ -1,4 +1,5 @@
 from fastapi import FastAPI, HTTPException, Response
+from hosted_films import hosted_films
 from film_import import ImportRequest, analyze_export
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
@@ -72,10 +73,12 @@ class FilmStats(BaseModel):
 
 class AnalyzeResponse(BaseModel):
     username: str
-    obscurity_score: float
+    obscurity_score: float | None
+    watch_count_coverage: int
+    score_range: list[float] | None = None
     total_films: int
     average_rating: float | None
-    median_watches: int | None  # Added missing field
+    median_watches: int | float | None
     top_genres: dict[str, int]
     decade_breakdown: dict[str, int]
     country_breakdown: dict[str, int]
@@ -215,9 +218,11 @@ async def analyze_user(request: AnalyzeRequest):
         raise HTTPException(status_code=400, detail="Please enter a Letterboxd username.")
 
     try:
-        # A connected helper handles live public profiles. When it is offline or
-        # can't complete a lookup, retain the server's existing lookup and RSS path.
-        raw = await request_films(username)
+        # Prefer complete hosted data when configured. Discard incomplete
+        # responses and retain the existing helper and direct fallback paths.
+        raw = await hosted_films(username)
+        if not raw:
+            raw = await request_films(username)
         if raw:
             films = enrich_from_catalogue(raw, "full_scrape")
         else:

@@ -25,3 +25,19 @@ class LookupTests(TestCase):
         self.assertEqual(r.status_code, 400)
         worker.assert_not_called()
         direct.assert_not_called()
+
+    def test_live_counts_survive_missing_catalogue_rows(self):
+        raw = [
+            dict(slug='one', title='One', year=2020, letterboxd_watches=124827),
+            dict(slug='two', title='Two', year=2000),
+            dict(slug='three', title='Three', year=2024, letterboxd_watches=1808),
+        ]
+        with patch.object(main, 'hosted_films', return_value=None), \
+                patch.object(main, 'request_films', return_value=raw), \
+                patch('scraper.get_films_by_slugs', return_value={}):
+            result = TestClient(main.app).post('/analyze', json={'username': 'viewer'}).json()
+        self.assertEqual(result['total_films'], 3)
+        self.assertEqual(result['watch_count_coverage'], 2)
+        self.assertEqual(result['median_watches'], 63317.5)
+        self.assertEqual([f['watches'] for f in result['most_obscure_films']], [1808, 124827])
+        self.assertIsNotNone(result['score_range'])

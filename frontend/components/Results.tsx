@@ -41,7 +41,30 @@ export default function Results({ data }: Props) {
     >
       {/* Obscurity Score */}
       <motion.div variants={item}>
-        <ObscurityScore score={data.obscurity_score} username={data.data_source === 'export' ? '' : data.username} />
+        {data.is_partial_data ? (
+          <h2 className="text-center font-display text-xl text-lb-white">
+            {data.data_source === 'rss_fallback' ? 'Recent films preview' : 'Partial profile'}
+          </h2>
+        ) : data.obscurity_score !== null && data.watch_count_coverage !== 0 ? (
+          <ObscurityScore score={data.obscurity_score} username={data.data_source === 'export' ? '' : data.username} />
+        ) : (
+          <p className="stat-card rounded-xl p-5 text-center text-lb-white">
+            No score available. We couldn’t find watch counts for these films.
+          </p>
+        )}
+        {data.watch_count_coverage != null && (
+          <div className="mt-3 space-y-1 text-center text-sm text-lb-text">
+            <p>
+              Our catalogue snapshot includes watch counts for {data.watch_count_coverage.toLocaleString()} of {data.total_films.toLocaleString()} {data.total_films === 1 ? 'film' : 'films'}.
+            </p>
+            {!data.is_partial_data && data.score_range && (
+              <p>
+                <strong className="text-lb-white">Possible score {data.score_range[0]}–{data.score_range[1]}.</strong>{' '}
+                {data.watch_count_coverage === 0 ? 'Without any counts, we can only show the full range.' : 'The score uses known counts. Missing counts could shift it within this range.'}
+              </p>
+            )}
+          </div>
+        )}
       </motion.div>
 
       {/* Quick Stats */}
@@ -69,7 +92,7 @@ export default function Results({ data }: Props) {
       {data.films_by_decade && Object.keys(data.films_by_decade).length > 0 && (
         <motion.div variants={item} className="stat-card rounded-xl p-5">
           <h3 className="font-display text-lg text-lb-white mb-1">Your Deep Cuts by Decade</h3>
-          <p className="text-lb-text text-sm mb-4">Your most obscure films from each era</p>
+          <p className="text-lb-text text-sm mb-4">Films with the fewest recorded viewers in each era</p>
           <FilmsByDecade 
             filmsByDecade={data.films_by_decade} 
             decadeBreakdown={data.decade_breakdown}
@@ -87,7 +110,7 @@ export default function Results({ data }: Props) {
       {data.most_obscure_films.length > 0 && (
         <motion.div variants={item} className="stat-card rounded-xl p-5">
           <h3 className="font-display text-lg text-lb-white mb-1">Most Obscure</h3>
-          <p className="text-lb-text text-sm mb-4">Your hidden gems</p>
+          <p className="text-lb-text text-sm mb-4">Fewest viewers among films with known counts</p>
           <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 gap-3">
             {data.most_obscure_films.map((film, index) => (
               <FilmCard key={film.title + index} film={film} rank={index + 1} type="obscure" />
@@ -100,7 +123,7 @@ export default function Results({ data }: Props) {
       {data.most_mainstream_films.length > 0 && (
         <motion.div variants={item} className="stat-card rounded-xl p-5">
           <h3 className="font-display text-lg text-lb-white mb-1">Most Popular</h3>
-          <p className="text-lb-text text-sm mb-4">Your crowd-pleasers</p>
+          <p className="text-lb-text text-sm mb-4">Most viewers among films with known counts</p>
           <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 gap-3">
             {data.most_mainstream_films.map((film, index) => (
               <FilmCard key={film.title + index} film={film} rank={index + 1} type="mainstream" />

@@ -15,6 +15,9 @@ class WorkerTest(unittest.TestCase):
         p = patch.object(worker, "get_user_film_list")
         self.fetch = p.start()
         self.addCleanup(p.stop)
+        p = patch.object(worker, "known_slugs", return_value={"a"})
+        self.known = p.start()
+        self.addCleanup(p.stop)
 
     def result(self):
         worker.process_one(self.session)
@@ -62,3 +65,48 @@ class WorkerTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             worker.process_one(self.session)
         self.fetch.assert_not_awaited()
+
+
+class CountsTest(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.films = [{"slug": s} for s in ("known", "unknown", "other", "../bad")]
+        for target, name, value in [
+            (worker, "known_slugs", Mock(return_value={"known"})),
+            (worker, "_counts", {}),
+            (worker, "LetterboxdClient", Mock()),
+        ]:
+            p = patch.object(target, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+        from unittest.mock import AsyncMock, MagicMock
+        self.client = MagicMock()
+        worker.LetterboxdClient.return_value.__aenter__ = AsyncMock(return_value=self.client)
+        worker.LetterboxdClient.return_value.__aexit__ = AsyncMock(return_value=False)
+        self.client.fetch = AsyncMock()
+        self.client.fetch.return_value = (
+            '<div class="production-statistic -watches" aria-label="Watched by 1,234 members"></div>'
+        )
+
+    async def test_only_unknown_and_cached_by_slug(self):
+        with patch.object(worker, "MAX_LOOKUPS", 1):
+            await worker.fill_missing_counts(self.films)
+        self.assertEqual(self.films[1]["letterboxd_watches"], 1234)
+        self.assertNotIn("letterboxd_watches", self.films[0])
+        replay = [{"slug": "unknown"}]
+        await worker.fill_missing_counts(replay)
+        self.assertEqual(replay[0]["letterboxd_watches"], 1234)
+        self.client.fetch.assert_awaited_once_with(
+            "https://letterboxd.com/csi/film/unknown/stats/", single_attempt=True
+        )
+
+    async def test_denial_stops_all_followup(self):
+        self.client.fetch.side_effect = Exception("HTTP 429 error")
+        await worker.fill_missing_counts(self.films)
+        self.client.fetch.assert_awaited_once()
+        self.assertFalse(worker._counts)
+
+    async def test_expired_cache_and_bad_slug(self):
+        worker._counts["unknown"] = (0, 3)
+        await worker.fill_missing_counts([self.films[1], self.films[3]])
+        self.client.fetch.assert_awaited_once()
+        self.assertEqual(self.films[1]["letterboxd_watches"], 1234)

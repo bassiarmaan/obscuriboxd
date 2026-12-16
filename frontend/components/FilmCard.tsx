@@ -17,15 +17,6 @@ type Props = {
   type: 'obscure' | 'mainstream'
 }
 
-function formatWatches(watches: number): string {
-  if (watches >= 1_000_000) {
-    return `${(watches / 1_000_000).toFixed(1)}M`
-  } else if (watches >= 1_000) {
-    return `${(watches / 1_000).toFixed(1)}K`
-  }
-  return watches.toString()
-}
-
 export default function FilmCard({ film, rank, type }: Props) {
   // Support both TMDb and Letterboxd poster URLs
   const posterUrl = film.poster_path
@@ -48,7 +39,7 @@ export default function FilmCard({ film, rank, type }: Props) {
       </div>
 
       {/* Poster */}
-      <div className="aspect-[2/3] rounded-md overflow-hidden bg-lb-card border border-lb-border group-hover:border-lb-green/50 transition-colors">
+      <div className="relative aspect-[2/3] rounded-md overflow-hidden bg-lb-card border border-lb-border group-hover:border-lb-green/50 transition-colors">
         {posterUrl ? (
           <img
             src={posterUrl}
@@ -69,9 +60,6 @@ export default function FilmCard({ film, rank, type }: Props) {
             {film.director && (
               <p className="text-lb-text-light truncate">{film.director}</p>
             )}
-            {film.watches && (
-              <p className="text-lb-green">{formatWatches(film.watches)} watches</p>
-            )}
           </div>
         </div>
       </div>
@@ -81,6 +69,9 @@ export default function FilmCard({ film, rank, type }: Props) {
         {film.title}
       </h4>
       <p className="text-xs text-lb-text">{film.year || '—'}</p>
+      {film.watches != null && (
+        <p className="text-xs text-lb-green">{film.watches.toLocaleString()} {film.watches === 1 ? 'member' : 'members'}</p>
+      )}
     </motion.div>
   )
 }

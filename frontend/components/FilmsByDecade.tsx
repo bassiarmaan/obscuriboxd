@@ -1,7 +1,7 @@
 'use client'
 
 import { motion } from 'framer-motion'
-import { useState, useEffect } from 'react'
+import { useState } from 'react'
 
 type Film = {
   title: string
@@ -20,21 +20,16 @@ type Props = {
 
 export default function FilmsByDecade({ filmsByDecade, decadeBreakdown }: Props) {
   // Get all decades that have films, sorted (most recent first)
-  const decades = Object.keys(decadeBreakdown)
+  const decades = Object.keys(filmsByDecade)
+    .filter(decade => filmsByDecade[decade].length > 0)
     .sort((a, b) => {
       const decadeA = parseInt(a.replace('s', ''))
       const decadeB = parseInt(b.replace('s', ''))
       return decadeB - decadeA
     })
 
-  const [selectedDecade, setSelectedDecade] = useState<string | null>(null)
-
-  // Set default selected decade when decades are available
-  useEffect(() => {
-    if (decades.length > 0 && !selectedDecade) {
-      setSelectedDecade(decades[0])
-    }
-  }, [decades, selectedDecade])
+  const [selection, setSelectedDecade] = useState<string | null>(null)
+  const selectedDecade = selection && decades.includes(selection) ? selection : decades[0]
 
   // Get films for selected decade
   const selectedFilms = selectedDecade ? (filmsByDecade[selectedDecade] || []) : []
@@ -120,8 +115,8 @@ export default function FilmsByDecade({ filmsByDecade, decadeBreakdown }: Props)
                           {film.director && (
                             <p className="text-lb-text-light truncate">{film.director}</p>
                           )}
-                          {film.obscurity_score && (
-                            <p className="text-lb-orange font-medium">{film.obscurity_score}% obscure</p>
+                          {film.obscurity_score != null && (
+                            <p className="text-lb-orange font-medium">Obscurity {film.obscurity_score}/100</p>
                           )}
                         </div>
                       </div>
@@ -130,6 +125,9 @@ export default function FilmsByDecade({ filmsByDecade, decadeBreakdown }: Props)
                       {film.title}
                     </h4>
                     <p className="text-xs text-lb-text">{film.year}</p>
+                    {film.watches != null && (
+                      <p className="text-xs text-lb-green">{film.watches.toLocaleString()} {film.watches === 1 ? 'member' : 'members'}</p>
+                    )}
                   </motion.div>
                 )
               })}

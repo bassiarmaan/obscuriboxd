@@ -6,7 +6,7 @@ import Link from 'next/link'
 const faqs = [
   {
     question: 'How is the obscurity score calculated?',
-    answer: 'Your score is based on the popularity of films you\'ve watched on Letterboxd. Films with fewer watches contribute more to your score.',
+    answer: 'We use a catalogue snapshot of how many Letterboxd members watched each film. A lower median watch count means a higher obscurity score. Counts can change over time. When some counts are missing, we show how much they could change the score.',
   },
   {
     question: 'Do I need a public profile?',
@@ -14,7 +14,7 @@ const faqs = [
   },
   {
     question: 'How does a username lookup work?',
-    answer: 'Our server or the site operator’s Mac uses the username to read public films and ratings. You never need to share your login. If we only get part of your history, we label the score as partial.',
+    answer: 'Our server or the site operator’s Mac uses the username to read public films and ratings. You never need to share your login. If we only get part of your history, we flag the history as partial.',
   },
   {
     question: 'Can I share my results?',

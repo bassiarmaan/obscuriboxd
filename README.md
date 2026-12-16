@@ -52,7 +52,15 @@ Get a personalized score from 0-100 that measures how mainstream or obscure your
 
 ### When a profile is incomplete
 
-Letterboxd can limit profile requests from the hosted API. A partial result shows the number of films retrieved. To analyze a complete history, choose **Import your full Letterboxd history** on the homepage or above the partial score. Select your Letterboxd data export ZIP (includes ratings) or watched.csv. The browser extracts only film titles, years, slugs and ratings. The API matches short links by unique title and year and reports how many watch counts were estimated.
+Letterboxd can limit profile requests from the hosted API. A partial result shows the number of films retrieved. To analyze a complete history, choose **Import your full Letterboxd history** on the homepage or above the partial score. Select your Letterboxd data export ZIP (includes ratings) or watched.csv. The browser extracts only film titles, years, slugs and ratings. The API matches short links by unique title and year and reports how many watch counts were available.
+
+### What the score measures
+
+Public profiles and imports use the same catalogue. Counts are snapshots of members who watched a film. A missing title stays in the total and contributes to ratings, but only titles with measured counts enter the watch-count median and rankings. The worker can look up missing counts within a time budget. Unknowns are never assigned a popularity value. When coverage is incomplete, the range shows how far the score could move under extreme values for those missing counts while holding the diversity adjustment constant. It is a sensitivity check, not a statistical confidence interval.
+
+### Optional hosted username source
+
+If the deployment operator has approved API.SH and obtained a key, setting `APISH_KEY` on the Render server enables its paginated member-films endpoint before the Mac worker. It receives the public username and page number. This integration is off when the variable is absent. Never put the key in the frontend. A lookup can consume up to 50 page requests. Set a provider-side spending limit before activation. Verify provider responses against a known profile before relying on this source. Partial responses, timeouts and missing credentials fall through to existing sources.
 
 ## 🛠️ Technologies
 

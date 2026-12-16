@@ -39,7 +39,7 @@ export default function PrivacyPage() {
                   <li>Your list of watched films</li>
                   <li>Your film ratings (if public or included in your import)</li>
                 </ul>
-                <p className="mt-2">For public profile lookups, our server may send the username to the site operator’s Mac to retrieve public films and ratings. This step uses no login credentials, cookies from your browser or export files.</p>
+                <p className="mt-2">For public profile lookups, our server may send the username to API.SH when enabled or to the site operator’s Mac to retrieve public films and ratings. This step uses no login credentials, cookies from your browser or export files.</p>
                 <p className="mt-2">If you choose an export, your browser reads watched.csv and, when available, ratings.csv. Only film titles, years, slugs and ratings are sent for analysis. The archive stays on your device.</p>
               </Section>
 

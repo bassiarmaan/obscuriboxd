@@ -21,7 +21,7 @@ Control points (watches -> score):
 """
 
 from collections import Counter
-import math
+from statistics import median
 
 
 # Control points: (watches, score) - carefully tuned for score diversity
@@ -48,7 +48,7 @@ SCORE_CURVE = [
 ]
 
 
-def calculate_obscurity_from_watches(watches: int) -> float:
+def calculate_obscurity_from_watches(watches: int | float) -> float:
     """
     Calculate obscurity score using piecewise linear interpolation.
     This gives us precise control over score distribution.
@@ -74,49 +74,60 @@ def calculate_obscurity_from_watches(watches: int) -> float:
             score = upper_score + ratio * (lower_score - upper_score)
             return score
     
-    return 50.0
+    raise ValueError("Invalid watch count")
 
 
-def get_film_obscurity(film: dict) -> tuple[float, str]:
-    """Get obscurity score for a single film based on Letterboxd watch counts."""
-    lb_watches = film.get('letterboxd_watches')
-    
-    if lb_watches is not None:
-        if lb_watches == 0:
-            # 0 watches = 100% obscure
-            return 100.0, 'letterboxd'
-        elif lb_watches > 0:
-            score = calculate_obscurity_from_watches(lb_watches)
-            return score, 'letterboxd'
-    
-    # If we don't have watch data, this shouldn't happen with our new scraper
-    # But handle it gracefully - assume moderately obscure
-    # This could happen if the stats endpoint fails for a specific film
-    return 75.0, 'missing_data'
+def _known(film: dict) -> bool:
+    watches = film.get("letterboxd_watches")
+    return type(watches) is int and watches >= 0
+
+
+def get_film_obscurity(film: dict) -> tuple[float | None, str]:
+    if not _known(film):
+        return None, "missing_data"
+    return calculate_obscurity_from_watches(film["letterboxd_watches"]), "letterboxd"
+
+
+def _score(counts: list[int], bonus: float):
+    if not counts:
+        return None, None
+    middle = median(counts)
+    return min(100.0, calculate_obscurity_from_watches(middle) + bonus), middle
+
+
+def calculate_obscurity_score(films: list[dict]) -> tuple[float | None, int | float | None]:
+    counts = [f["letterboxd_watches"] for f in films if _known(f)]
+    return _score(counts, calculate_diversity_bonus(films))
+
+
+def _bounds(counts: list[int], missing: int, bonus: float):
+    if not missing:
+        return None
+    # The median is monotone and the curve is nonincreasing. With two central
+    # values even one unknown at twice the curve cutoff saturates their mean.
+    high = 2 * SCORE_CURVE[0][0]
+    low_score, _ = _score(counts + [high] * missing, bonus)
+    high_score, _ = _score(counts + [0] * missing, bonus)
+    return [round(low_score, 1), round(high_score, 1)]
+
+
+def _highlight(film: dict) -> dict:
+    return {
+        "title": film.get("title"),
+        "year": film.get("year"),
+        "watches": film["letterboxd_watches"],
+        "director": film.get("director"),
+        "poster_path": film.get("poster_path"),
+    }
 
 
 def calculate_obscurity_stats(films: list[dict], username: str) -> dict:
-    """Calculate the obscurity score and generate detailed statistics."""
-    
-    if not films:
-        return {
-            "username": username,
-            "obscurity_score": 0,
-            "total_films": 0,
-            "average_rating": None,
-            "median_watches": None,
-            "top_genres": {},
-            "decade_breakdown": {},
-            "country_breakdown": {},
-            "most_obscure_films": [],
-            "most_mainstream_films": [],
-            "director_counts": {},
-            "rating_distribution": {},
-            "mood_analysis": {},
-        }
-    
-    obscurity_score, median_watches = calculate_obscurity_score(films)
-    
+    """Score and rank measured counts, keeping the full library for metadata."""
+    ranked = sorted((f for f in films if _known(f)), key=lambda f: f["letterboxd_watches"])
+    counts = [film["letterboxd_watches"] for film in ranked]
+    bonus = calculate_diversity_bonus(films)
+    obscurity_score, median_watches = _score(counts, bonus)
+
     # Genre breakdown
     genre_counts = Counter()
     for film in films:
@@ -156,70 +167,24 @@ def calculate_obscurity_stats(films: list[dict], username: str) -> dict:
     
     average_rating = sum(ratings) / len(ratings) if ratings else None
     
-    # Sort films by their individual obscurity score
-    films_with_scores = []
-    for f in films:
-        score, source = get_film_obscurity(f)
-        films_with_scores.append((f, score, source))
-    
-    # Sort by obscurity score (highest = most obscure)
-    films_with_scores.sort(key=lambda x: x[1], reverse=True)
-    
-    most_obscure = [
-        {
-            "title": f.get('title'),
-            "year": f.get('year'),
-            "watches": f.get('letterboxd_watches'),
-            "director": f.get('director'),
-            "poster_path": f.get('poster_path'),
-        }
-        for f, score, source in films_with_scores[:5]
-    ]
-    
-    most_mainstream = [
-        {
-            "title": f.get('title'),
-            "year": f.get('year'),
-            "watches": f.get('letterboxd_watches'),
-            "director": f.get('director'),
-            "poster_path": f.get('poster_path'),
-        }
-        for f, score, source in films_with_scores[-5:][::-1]
-    ]
-    
+    most_obscure = [_highlight(f) for f in ranked[:5]]
+    most_mainstream = [_highlight(f) for f in reversed(ranked[-5:])]
     mood_analysis = calculate_mood_analysis(films)
-    
-    # Films by decade - top 5 MOST OBSCURE per decade (lowest watches = most obscure)
+
     films_by_decade = {}
-    for film in films:
-        year = film.get('year')
+    for film in ranked:
+        year = film.get("year")
         if year:
-            decade = f"{(year // 10) * 10}s"
-            if decade not in films_by_decade:
-                films_by_decade[decade] = []
-            
-            # Calculate obscurity score for ranking
-            score, _ = get_film_obscurity(film)
-            films_by_decade[decade].append({
-                "title": film.get('title'),
-                "year": film.get('year'),
-                "watches": film.get('letterboxd_watches'),
-                "director": film.get('director'),
-                "poster_path": film.get('poster_path'),
-                "obscurity_score": round(score, 1),
-            })
-    
-    # Sort each decade by obscurity score (highest = most obscure) and limit to 5
-    for decade in films_by_decade:
-        films_by_decade[decade] = sorted(
-            films_by_decade[decade],
-            key=lambda x: x.get('obscurity_score', 0),
-            reverse=True
-        )[:5]
-    
+            picks = films_by_decade.setdefault(f"{(year // 10) * 10}s", [])
+            if len(picks) < 5:
+                score = calculate_obscurity_from_watches(film["letterboxd_watches"])
+                picks.append({**_highlight(film), "obscurity_score": round(score, 1)})
+
     return {
         "username": username,
-        "obscurity_score": round(obscurity_score, 1),
+        "obscurity_score": round(obscurity_score, 1) if obscurity_score is not None else None,
+        "watch_count_coverage": len(counts),
+        "score_range": _bounds(counts, len(films) - len(counts), bonus),
         "total_films": len(films),
         "average_rating": round(average_rating, 2) if average_rating else None,
         "median_watches": median_watches,
@@ -233,45 +198,6 @@ def calculate_obscurity_stats(films: list[dict], username: str) -> dict:
         "mood_analysis": mood_analysis,
         "films_by_decade": films_by_decade,
     }
-
-
-def calculate_obscurity_score(films: list[dict]) -> tuple[float, int]:
-    """
-    Calculate overall obscurity score using MEDIAN watch count.
-    """
-    if not films:
-        return 50, 0
-    
-    # Get all Letterboxd watch counts
-    lb_watches = [f.get('letterboxd_watches') for f in films if f.get('letterboxd_watches')]
-    
-    if lb_watches and len(lb_watches) >= 3:
-        # Calculate median
-        lb_watches.sort()
-        n = len(lb_watches)
-        if n % 2 == 0:
-            median_watches = (lb_watches[n//2 - 1] + lb_watches[n//2]) // 2
-        else:
-            median_watches = lb_watches[n//2]
-        
-        # Calculate score from median
-        base_score = calculate_obscurity_from_watches(median_watches)
-        
-        # Small diversity bonus (max +3) for international/classic films
-        bonus = calculate_diversity_bonus(films)
-        
-        final_score = max(0, min(100, base_score + bonus))
-        return final_score, median_watches
-    
-    # Fallback: use individual film scores
-    film_scores = [get_film_obscurity(f)[0] for f in films]
-    if film_scores:
-        film_scores.sort()
-        median_score = film_scores[len(film_scores)//2]
-        bonus = calculate_diversity_bonus(films)
-        return max(0, min(100, median_score + bonus)), 0
-    
-    return 50, 0
 
 
 def calculate_diversity_bonus(films: list[dict]) -> float:

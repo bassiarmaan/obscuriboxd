@@ -18,7 +18,9 @@ export type Film = {
 
 export type AnalysisResult = {
   username: string
-  obscurity_score: number
+  obscurity_score: number | null
+  watch_count_coverage: number
+  score_range: [number, number] | null
   total_films: number
   average_rating: number | null
   top_genres: Record<string, number>
@@ -64,7 +66,7 @@ export default function Home() {
 
       const data = await response.json()
       
-      if (!data || !Number.isFinite(data.obscurity_score) || !Number.isInteger(data.total_films)) {
+      if (!data || (data.obscurity_score !== null && !Number.isFinite(data.obscurity_score)) || !Number.isInteger(data.total_films)) {
         throw new Error('The profile response was incomplete. Try again or import your Letterboxd export.')
       }
       setIsLoadingComplete(true)
@@ -222,9 +224,15 @@ export default function Home() {
             >
               {results.is_partial_data && (
                 <div role="status" className="mb-6 rounded-xl border border-amber-500/40 bg-amber-500/10 p-5 text-sm text-amber-200">
-                  <h2 className="mb-1 text-base font-bold">Partial score · {results.total_films.toLocaleString()} {results.total_films === 1 ? 'film' : 'films'}</h2>
+                  <h2 className="mb-1 text-base font-bold">Partial profile · {results.total_films.toLocaleString()} {results.total_films === 1 ? 'film' : 'films'}</h2>
                   {results.data_note || 'Letterboxd did not return your full profile.'}
-                  <ExportImport onResult={setResults} expanded />
+                  <div className="mt-3">
+                    <button type="button" onClick={() => handleAnalyze(results.username)}
+                      className="rounded-md bg-lb-green px-4 py-2 font-semibold text-lb-darker">
+                      Retry full profile
+                    </button>
+                  </div>
+                  <ExportImport onResult={setResults} />
                 </div>
               )}
               {results.data_source === 'export' && (

@@ -397,7 +397,7 @@ async def get_user_films(username: str) -> list[dict]:
     Analyze a user's profile against the local watch-count database.
 
     Scrapes the user's film list live, then fills watch counts + metadata from the DB.
-    Films not in the DB are treated as obscure via a default watch count.
+    A missing watch count is unknown, not evidence of obscurity.
     """
     films, data_source = await get_user_film_list(username, interactive=True)
 
@@ -413,34 +413,14 @@ def enrich_from_catalogue(films: list[dict], data_source: str) -> list[dict]:
         db_films.update(get_films_by_slugs(slugs[start:start + 900]))
     print(f"   Found {len(db_films)} films in database")
     
-    # DB-only enrichment: watch counts and film metadata come entirely from our
-    # precomputed local database (built offline via populate_local.py). We do NOT scrape
-    # individual film stats live on the server - that is what kept getting Cloudflare-blocked.
-    #
-    # Films that are NOT in our DB are, by construction (the DB holds the most-watched films),
-    # almost certainly obscure. We assign them a low default watch count so they are correctly
-    # reflected as obscure in the median-based score instead of being dropped.
-    DEFAULT_OBSCURE_WATCHES = int(os.getenv("DEFAULT_OBSCURE_WATCHES", "2000"))
-
     enriched_films = []
-    from_db_count = 0
-    missing_count = 0
-
     for film in films:
-        slug = film.get('slug')
-        if slug and slug in db_films:
-            # Film exists in database - use DB data but keep the user's own rating.
-            db_film = db_films[slug]
-            film = {**film, **{k: v for k, v in db_film.items() if k != 'user_rating'}}
-            from_db_count += 1
-        else:
-            # Not in our precomputed DB -> treat as obscure.
-            if film.get('letterboxd_watches') is None:
-                film = {**film, 'letterboxd_watches': DEFAULT_OBSCURE_WATCHES}
-            missing_count += 1
-        enriched_films.append(film)
-
-    print(f"📊 Database lookup: {from_db_count} from DB, {missing_count} not in DB (treated as obscure, default {DEFAULT_OBSCURE_WATCHES} watches)")
+        metadata = db_films.get(film.get("slug"), {})
+        merged = {**film, **{k: v for k, v in metadata.items() if v is not None and k != "user_rating"}}
+        # A verified count returned by the worker is fresher than the catalogue.
+        if film.get("letterboxd_watches") is not None:
+            merged["letterboxd_watches"] = film["letterboxd_watches"]
+        enriched_films.append(merged)
 
     # Tag the data source so the API can tell the frontend whether this was a full analysis,
     # a partial one (some pages blocked), or an RSS-only fallback (recent films only).
