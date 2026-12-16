@@ -12,6 +12,16 @@ def stats(*counts):
 
 
 class MeasuredScores(unittest.TestCase):
+    def test_country_count_includes_the_long_tail(self):
+        films = [{"production_countries": [str(i)]} for i in range(15)]
+        self.assertEqual(len(calculate_obscurity_stats(films, "viewer")["country_breakdown"]), 15)
+
+    def test_only_dated_measured_records_contribute_to_snapshot_age(self):
+        films = [{"letterboxd_watches": 374, "catalogue_date": "2026-04-30"},
+                 {"letterboxd_watches": 501, "catalogue_date": "2025-08-10"},
+                 {"letterboxd_watches": 77}, {"catalogue_date": "2024-01-01"}]
+        self.assertEqual(calculate_obscurity_stats(films, "viewer")["oldest_catalogue_entry"], "2025-08-10")
+
     def test_no_data(self):
         self.assertIsNone(stats()["score_range"])
         self.assertEqual(get_film_obscurity({}), (None, "missing_data"))

@@ -2,7 +2,6 @@
 
 import asyncio
 from contextlib import closing, redirect_stderr, redirect_stdout
-import os
 from pathlib import Path
 import re
 import sqlite3
@@ -110,7 +109,9 @@ async def profile(username):
 
 
 def process_one(session):
-    claim = session.post(f"{BASE}/claim", timeout=35, allow_redirects=False)
+    claim = session.post(
+        f"{BASE}/claim", headers={"X-Worker-Ack": "1"}, timeout=35, allow_redirects=False
+    )
     if claim.status_code == 204:
         return
     if claim.status_code != 200:
@@ -119,6 +120,12 @@ def process_one(session):
     job_id = job["id"]
     if not isinstance(job_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", job_id):
         raise ValueError("Invalid job ID")
+    if job.get("ack_required"):
+        ack = session.post(
+            f"{BASE}/ack", json={"id": job_id}, timeout=4, allow_redirects=False
+        )
+        if ack.status_code != 204:
+            raise RuntimeError("Acknowledgement rejected")
     films = asyncio.run(profile(job.get("username")))
     response = session.post(
         f"{BASE}/result", json={"id": job_id, "films": films},
@@ -129,9 +136,6 @@ def process_one(session):
 
 
 def main():
-    # Keep managed provider credentials out of the interactive fetch path.
-    for key in ("SCRAPINGBEE_API_KEY", "ZENROWS_API_KEY"):
-        os.environ.pop(key, None)
     with requests.Session() as session:
         session.trust_env = False
         delay = 1

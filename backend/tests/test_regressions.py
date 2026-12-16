@@ -116,6 +116,8 @@ class AnalyzeEndpointTests(unittest.TestCase):
         payload = response.json()
         self.assertEqual(payload["data_source"], "rss_fallback")
         self.assertTrue(payload["is_partial_data"])
+        self.assertIsNone(payload["obscurity_score"])
+        self.assertIsNone(payload["score_range"])
         self.assertIn("only recent RSS films were analyzed", payload["data_note"])
 
 
@@ -229,29 +231,18 @@ class ScraperRegressionTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(client.fetch.await_count, 3)
         client.rewarm.assert_awaited()
 
-    async def test_managed_scraper_prefers_explicit_provider(self) -> None:
-        with patch.dict("os.environ", {"SCRAPER_PROVIDER": "scrapingbee"}, clear=False), patch.object(
-            scraper, "fetch_with_scrapingbee", new=AsyncMock(return_value="<html>ok</html>")
-        ) as scrapingbee_mock, patch.object(
-            scraper, "fetch_with_zenrows", new=AsyncMock(return_value="<html>zen</html>")
-        ) as zenrows_mock:
-            html = await scraper.fetch_with_managed_scraper("https://example.com")
-
-        self.assertEqual(html, "<html>ok</html>")
-        scrapingbee_mock.assert_awaited_once()
-        zenrows_mock.assert_not_awaited()
-
-    async def test_managed_scraper_tries_both_when_provider_unspecified(self) -> None:
-        with patch.dict("os.environ", {"SCRAPER_PROVIDER": ""}, clear=False), patch.object(
-            scraper, "fetch_with_scrapingbee", new=AsyncMock(return_value=None)
-        ) as scrapingbee_mock, patch.object(
-            scraper, "fetch_with_zenrows", new=AsyncMock(return_value="<html>zen</html>")
-        ) as zenrows_mock:
-            html = await scraper.fetch_with_managed_scraper("https://example.com")
-
-        self.assertEqual(html, "<html>zen</html>")
-        scrapingbee_mock.assert_awaited_once()
-        zenrows_mock.assert_awaited_once()
+    async def test_profile_fetch_stays_on_letterboxd(self) -> None:
+        client = scraper.LetterboxdClient(warm=False)
+        client._session = AsyncMock()
+        client._session.get.return_value.status_code = 302
+        url = "https://letterboxd.com/testuser/films/page/1/"
+        with patch.object(scraper, "CURL_CFFI_AVAILABLE", True):
+            with self.assertRaisesRegex(Exception, "HTTP 302"):
+                await client.fetch(url, single_attempt=True)
+        client._session.get.assert_awaited_once()
+        call = client._session.get.await_args
+        self.assertEqual(call.args, (url,))
+        self.assertFalse(call.kwargs["allow_redirects"])
 
 
 if __name__ == "__main__":

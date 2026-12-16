@@ -20,6 +20,7 @@ export type AnalysisResult = {
   username: string
   obscurity_score: number | null
   watch_count_coverage: number
+  oldest_catalogue_entry?: string | null
   score_range: [number, number] | null
   total_films: number
   average_rating: number | null
@@ -32,6 +33,8 @@ export type AnalysisResult = {
   rating_distribution: Record<string, number>
   mood_analysis: Record<string, number>
   films_by_decade: Record<string, Film[]>
+  cached_at?: string
+  stale?: boolean
   data_source?: string
   is_partial_data?: boolean
   data_note?: string | null
@@ -43,20 +46,20 @@ export default function Home() {
   const [results, setResults] = useState<AnalysisResult | null>(null)
   const [error, setError] = useState<string | null>(null)
 
-  const handleAnalyze = async (username: string) => {
+  const handleAnalyze = async (username: string, refresh = false) => {
     setIsLoading(true)
     setIsLoadingComplete(false)
     setError(null)
     setResults(null)
 
     try {
-      const apiUrl = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000'
-      const response = await fetch(`${apiUrl}/analyze`, {
+      const response = await fetch('/api/profile', {
+        signal: AbortSignal.timeout(125000),
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({ username }),
+        body: JSON.stringify({ username, refresh }),
       })
 
       if (!response.ok) {
@@ -222,12 +225,22 @@ export default function Home() {
               transition={{ duration: 0.4 }}
               className="w-full max-w-6xl"
             >
+              {results.cached_at && (
+                <div role="status" className="mb-5 flex flex-wrap items-center justify-center gap-3 text-sm text-lb-text">
+                  <span>
+                    {results.stale ? 'Live update unavailable. Showing the last complete result from ' : 'Last checked '}
+                    {new Date(results.cached_at).toLocaleString()}.
+                  </span>
+                  <button type="button" onClick={() => handleAnalyze(results.username, true)}
+                    className="font-semibold text-lb-green hover:underline">Update now</button>
+                </div>
+              )}
               {results.is_partial_data && (
                 <div role="status" className="mb-6 rounded-xl border border-amber-500/40 bg-amber-500/10 p-5 text-sm text-amber-200">
                   <h2 className="mb-1 text-base font-bold">Partial profile · {results.total_films.toLocaleString()} {results.total_films === 1 ? 'film' : 'films'}</h2>
                   {results.data_note || 'Letterboxd did not return your full profile.'}
                   <div className="mt-3">
-                    <button type="button" onClick={() => handleAnalyze(results.username)}
+                    <button type="button" onClick={() => handleAnalyze(results.username, true)}
                       className="rounded-md bg-lb-green px-4 py-2 font-semibold text-lb-darker">
                       Retry full profile
                     </button>

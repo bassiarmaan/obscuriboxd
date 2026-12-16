@@ -55,7 +55,12 @@ export default function Results({ data }: Props) {
         {data.watch_count_coverage != null && (
           <div className="mt-3 space-y-1 text-center text-sm text-lb-text">
             <p>
-              Our catalogue snapshot includes watch counts for {data.watch_count_coverage.toLocaleString()} of {data.total_films.toLocaleString()} {data.total_films === 1 ? 'film' : 'films'}.
+              We found watch counts for {data.watch_count_coverage.toLocaleString()} of {data.total_films.toLocaleString()} {data.total_films === 1 ? 'film' : 'films'}.{' '}
+              {data.oldest_catalogue_entry
+                ? `Some catalogue entries date back to ${new Date(data.oldest_catalogue_entry).toLocaleDateString('en-US', {
+                    month: 'long', year: 'numeric', timeZone: 'UTC',
+                  })}. Live counts may differ.`
+                : data.watch_count_coverage > 0 && 'These snapshots may differ from current Letterboxd totals.'}
             </p>
             {!data.is_partial_data && data.score_range && (
               <p>

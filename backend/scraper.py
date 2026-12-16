@@ -74,7 +74,7 @@ async def get_user_films_from_rss(username: str) -> list[dict]:
         }
         
         async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.get(rss_url, headers=headers) as response:
+            async with session.get(rss_url, headers=headers, allow_redirects=False) as response:
                 print(f"   RSS response status: {response.status}")
                 if response.status == 404:
                     raise Exception(f"User '{username}' not found")
@@ -233,7 +233,6 @@ async def get_user_film_list(username: str, *, interactive: bool = False) -> tup
 
     # One shared curl_cffi session for the whole pagination run so Cloudflare cookies
     # and the TLS fingerprint stay consistent across pages.
-    managed = bool(os.getenv("SCRAPINGBEE_API_KEY") or os.getenv("ZENROWS_API_KEY"))
     async with LetterboxdClient(warm=True, warm_timeout=3 if interactive else 20, interactive=interactive) as client:
         while True:
             url = f"https://letterboxd.com/{username}/films/page/{page}/"
@@ -248,7 +247,7 @@ async def get_user_film_list(username: str, *, interactive: bool = False) -> tup
                     if interactive:
                         # Don't run the offline retry ladder for a live user.
                         html = await asyncio.wait_for(
-                            client.fetch(url, retries=1, single_attempt=not managed), timeout=10
+                            client.fetch(url, retries=1, single_attempt=True), timeout=10
                         )
                     else:
                         html = await client.fetch(url, retries=3)
@@ -420,6 +419,7 @@ def enrich_from_catalogue(films: list[dict], data_source: str) -> list[dict]:
         # A verified count returned by the worker is fresher than the catalogue.
         if film.get("letterboxd_watches") is not None:
             merged["letterboxd_watches"] = film["letterboxd_watches"]
+            merged.pop("catalogue_date", None)
         enriched_films.append(merged)
 
     # Tag the data source so the API can tell the frontend whether this was a full analysis,
@@ -675,15 +675,45 @@ def parse_film_page(html: str) -> dict:
     if director_link:
         stats['director'] = director_link.get_text(strip=True)
     
-    # Get genres
-    genre_links = soup.select('#tab-genres a.text-slug')
-    if genre_links:
-        # Filter out the "Show All" and category-type genres
-        stats['genres'] = [
-            g.get_text(strip=True) for g in genre_links[:5]
-            if not g.get_text(strip=True).startswith('Show')
-        ]
-    
+    from genres import clean_genres
+
+    # Genres and themes share the same tab and styling. Only genre links
+    # identify actual genres; never infer them from the first few pills.
+    tab = soup.select_one("#tab-genres") or soup
+    links = tab.find_all("a", href=re.compile(
+        r"^(?:https?://(?:www\.)?letterboxd\.com)?/films/genre/[^/?#]+/?(?:[?#].*)?$"
+    ))
+    genres = clean_genres([" ".join(link.stripped_strings) for link in links])
+    if not genres:
+        # Letterboxd also embeds Movie schema inside optional CDATA comments.
+        import json
+
+        for script in soup.select('script[type="application/ld+json"]'):
+            raw = re.sub(r"^\s*/\*.*?\*/|/\*[^*]*\*/\s*$", "", script.string or "", flags=re.S)
+            try:
+                data = json.loads(raw)
+            except ValueError:
+                continue
+            if isinstance(data, dict):
+                data = data.get("@graph", [data])
+            if not isinstance(data, list):
+                continue
+            for node in data:
+                if not isinstance(node, dict) or node.get("@type") not in ("Movie", "TVSeries"):
+                    continue
+                values = node.get("genre", [])
+                if isinstance(values, str):
+                    values = values.split(",")
+                if isinstance(values, list):
+                    genres = clean_genres(values)
+                if genres:
+                    break
+            if genres:
+                break
+
+    if genres:
+        stats["genres"] = genres
+
     # Get countries
     country_links = soup.select('a[href*="/films/country/"]')
     if country_links:
@@ -746,105 +776,6 @@ def is_cloudflare_challenge(html: str) -> bool:
     return False
 
 
-async def fetch_with_scrapingbee(url: str, headers: dict | None = None) -> str | None:
-    """Try fetching with ScrapingBee. Returns HTML on success, None otherwise."""
-    api_key = os.getenv("SCRAPINGBEE_API_KEY")
-    if not api_key:
-        return None
-
-    params = {
-        "api_key": api_key,
-        "url": url,
-        "premium_proxy": "true",
-        "country_code": os.getenv("SCRAPINGBEE_COUNTRY", "us"),
-        "render_js": os.getenv("SCRAPINGBEE_RENDER_JS", "false"),
-    }
-    timeout = ClientTimeout(total=45, connect=15)
-
-    try:
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.get("https://app.scrapingbee.com/api/v1/", params=params, headers=headers) as response:
-                if response.status != 200:
-                    print(f"   ⚠️ ScrapingBee failed: HTTP {response.status}")
-                    return None
-
-                html = await response.text()
-                if not html:
-                    print("   ⚠️ ScrapingBee returned empty response")
-                    return None
-                if is_cloudflare_challenge(html):
-                    print("   ⚠️ ScrapingBee response still looks like Cloudflare challenge")
-                    return None
-
-                print(f"✅ Successfully fetched {url} via ScrapingBee (length: {len(html)})")
-                return html
-    except Exception as e:
-        print(f"   ⚠️ ScrapingBee error: {e}")
-        return None
-
-
-async def fetch_with_zenrows(url: str, headers: dict | None = None) -> str | None:
-    """Try fetching with ZenRows. Returns HTML on success, None otherwise."""
-    api_key = os.getenv("ZENROWS_API_KEY")
-    if not api_key:
-        return None
-
-    params = {
-        "apikey": api_key,
-        "url": url,
-        "premium_proxy": "true",
-        "js_render": os.getenv("ZENROWS_JS_RENDER", "true"),
-    }
-    timeout = ClientTimeout(total=45, connect=15)
-
-    try:
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.get("https://api.zenrows.com/v1/", params=params, headers=headers) as response:
-                if response.status != 200:
-                    print(f"   ⚠️ ZenRows failed: HTTP {response.status}")
-                    return None
-
-                html = await response.text()
-                if not html:
-                    print("   ⚠️ ZenRows returned empty response")
-                    return None
-                if is_cloudflare_challenge(html):
-                    print("   ⚠️ ZenRows response still looks like Cloudflare challenge")
-                    return None
-
-                print(f"✅ Successfully fetched {url} via ZenRows (length: {len(html)})")
-                return html
-    except Exception as e:
-        print(f"   ⚠️ ZenRows error: {e}")
-        return None
-
-
-async def fetch_with_managed_scraper(url: str, headers: dict | None = None) -> str | None:
-    """
-    Try a managed scraper provider for Cloudflare-blocked requests.
-    Supported providers:
-    - SCRAPINGBEE_API_KEY (+ optional SCRAPER_PROVIDER=scrapingbee)
-    - ZENROWS_API_KEY (+ optional SCRAPER_PROVIDER=zenrows)
-    """
-    provider = os.getenv("SCRAPER_PROVIDER", "").strip().lower()
-
-    if provider and provider not in {"scrapingbee", "zenrows"}:
-        print(f"   ⚠️ Unknown SCRAPER_PROVIDER='{provider}', skipping managed scraper fallback")
-        return None
-
-    if provider in {"", "scrapingbee"}:
-        html = await fetch_with_scrapingbee(url, headers)
-        if html:
-            return html
-
-    if provider in {"", "zenrows"}:
-        html = await fetch_with_zenrows(url, headers)
-        if html:
-            return html
-
-    return None
-
-
 class LetterboxdClient:
     """
     Shared curl_cffi session for one scrape run.
@@ -901,7 +832,7 @@ class LetterboxdClient:
                 url,
                 impersonate=self.profile,
                 timeout=30,
-                allow_redirects=True,
+                allow_redirects=False,
             )
         else:
             async with cffi_requests.AsyncSession() as session:
@@ -909,7 +840,7 @@ class LetterboxdClient:
                     url,
                     impersonate=self.profile,
                     timeout=30,
-                    allow_redirects=True,
+                    allow_redirects=False,
                 )
 
         status = resp.status_code
@@ -929,7 +860,7 @@ class LetterboxdClient:
 
     async def fetch(self, url: str, retries: int = FETCH_RETRIES, *, single_attempt: bool = False) -> str:
         """
-        Fetch a URL with retries, then managed-scraper / aiohttp fallbacks.
+        Fetch directly from Letterboxd via curl_cffi or aiohttp.
 
         Raises Exception('404 Not Found...') for missing pages (do not retry).
         Raises Exception('CLOUDFLARE_BLOCKED...') after exhausting retries.
@@ -963,44 +894,22 @@ class LetterboxdClient:
 
             print(f"⚠️  curl_cffi exhausted retries for {url}: {last_error}")
 
-            managed_html = await fetch_with_managed_scraper(url, get_headers())
-            if managed_html:
-                return managed_html
-            print("   Falling back to aiohttp...")
-        elif not single_attempt:
-            print("⚠️  curl_cffi unavailable, trying managed scraper / aiohttp...")
-            managed_html = await fetch_with_managed_scraper(url, get_headers())
-            if managed_html:
-                return managed_html
-
         # Plain aiohttp last resort (usually blocked on datacenter IPs).
         timeout = ClientTimeout(total=30, connect=10)
         request_headers = get_headers()
         async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.get(url, headers=request_headers) as response:
+            async with session.get(url, headers=request_headers, allow_redirects=False) as response:
                 if response.status == 404:
                     raise Exception("404 Not Found: User or page does not exist")
-                if single_attempt and response.status == 403:
+                if response.status == 403:
                     raise Exception("CLOUDFLARE_BLOCKED: 403 Forbidden")
                 if response.status != 200:
                     error_text = await response.text()
-                    if response.status == 403:
-                        print(f"   🛡️ aiohttp also received 403 for {url}")
-                        managed_html = await fetch_with_managed_scraper(url, request_headers)
-                        if managed_html:
-                            return managed_html
-                        raise Exception("CLOUDFLARE_BLOCKED: 403 Forbidden")
                     raise Exception(
                         f"HTTP {response.status} error: {response.reason}. Response: {error_text[:200]}"
                     )
                 html = await response.text()
                 if is_cloudflare_challenge(html):
-                    if single_attempt:
-                        raise Exception("CLOUDFLARE_BLOCKED: challenge page")
-                    print("   🛡️ aiohttp returned Cloudflare challenge page")
-                    managed_html = await fetch_with_managed_scraper(url, request_headers)
-                    if managed_html:
-                        return managed_html
                     raise Exception("CLOUDFLARE_BLOCKED: challenge page")
                 print(f"✅ Successfully fetched {url} via aiohttp (length: {len(html)})")
                 return html
@@ -1033,7 +942,7 @@ async def fetch_with_cloudflare_bypass(url: str, headers: dict = None) -> str:
     """
     Fetch a URL, defeating Cloudflare fingerprinting via curl_cffi browser impersonation.
 
-    Order: curl_cffi (primary) -> managed scraper API (if configured) -> plain aiohttp (last resort).
+    Both HTTP clients contact Letterboxd directly.
     """
     # headers kept for API compatibility; impersonation owns real browser headers.
     _ = headers

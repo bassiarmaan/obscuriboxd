@@ -7,11 +7,12 @@ import re
 import secrets
 from dataclasses import dataclass
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 DIGEST_FILE = Path(__file__).with_name("worker.sha256")
 CLAIM_SECONDS = 22
+ACK_SECONDS = 4
 JOB_SECONDS = 85
 MAX_JOBS = 5
 RECONNECT_SECONDS = 4
@@ -44,9 +45,12 @@ class WorkerFilm(BaseModel):
     letterboxd_watches: int | None = Field(default=None, ge=0, le=10_000_000_000)
 
 
-class WorkerResult(BaseModel):
+class JobID(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     id: str = Field(pattern=r"^[a-f0-9]{32}$")
+
+
+class WorkerResult(JobID):
     films: list[WorkerFilm] = Field(max_length=30_000)
 
     @model_validator(mode="after")
@@ -63,6 +67,7 @@ class _Job:
     result: asyncio.Future
     waiters: int = 0
     claimed: bool = False
+    ack_timer: asyncio.TimerHandle | None = None
 
 
 _jobs: dict[str, _Job] = {}
@@ -108,11 +113,27 @@ async def request_films(username: str) -> list[dict] | None:
     finally:
         job.waiters -= 1
         if not job.waiters and _jobs.get(username) is job:
-            del _jobs[username]
+            if job.ack_timer:
+                job.ack_timer.cancel()
+                _missed_ack(job.id)
+            else:
+                del _jobs[username]
+
+
+def _missed_ack(job_id: str):
+    # If a sleeping worker never received the long-poll response, there is
+    # no other consumer to handle queued usernames. Release all callers.
+    global _last_contact
+    if not any(job.id == job_id and job.ack_timer for job in _jobs.values()):
+        return
+    _last_contact = float("-inf")
+    for job in _jobs.values():
+        job.result.set_result(None)
+    _jobs.clear()
 
 
 @router.post("/claim")
-async def claim(response: Response):
+async def claim(response: Response, x_worker_ack: str = Header(default="")):
     global _listener, _last_contact, _reconnecting
     if _listener is not None or any(job.claimed for job in _jobs.values()):
         raise HTTPException(409, "Worker already active")
@@ -134,8 +155,24 @@ async def claim(response: Response):
         if job.deadline > loop.time():
             job.claimed = True
             response.headers["Cache-Control"] = "no-store"
-            return {"id": job.id, "username": username}
+            payload = {"id": job.id, "username": username}
+            # During rollout, older workers can still submit results directly.
+            if x_worker_ack == "1":
+                job.ack_timer = loop.call_later(ACK_SECONDS, _missed_ack, job.id)
+                payload["ack_required"] = True
+            return payload
     return Response(status_code=204)
+
+
+@router.post("/ack")
+async def acknowledge(payload: JobID):
+    now = asyncio.get_running_loop().time()
+    for job in _jobs.values():
+        if job.id == payload.id and job.ack_timer and job.deadline > now:
+            job.ack_timer.cancel()
+            job.ack_timer = None
+            return Response(status_code=204)
+    raise HTTPException(409, "Expired or unknown acknowledgement")
 
 
 @router.post("/result")
@@ -143,7 +180,7 @@ async def result(payload: WorkerResult):
     global _last_contact
     now = asyncio.get_running_loop().time()
     for username, job in _jobs.items():
-        if job.claimed and job.id == payload.id and job.deadline > now:
+        if job.claimed and job.ack_timer is None and job.id == payload.id and job.deadline > now:
             _last_contact = now
             del _jobs[username]
             job.result.set_result([

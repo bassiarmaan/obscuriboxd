@@ -1,16 +1,29 @@
-from fastapi import FastAPI, HTTPException, Response
-from hosted_films import hosted_films
+from fastapi import FastAPI, HTTPException, Response, Query
+from fastapi.concurrency import run_in_threadpool
+from contextlib import asynccontextmanager
+import asyncio
+import logging
+import sqlite3
 from film_import import ImportRequest, analyze_export
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from scraper import enrich_from_catalogue, get_user_films
 from profile_queue import router as profile_router, request_films
 import re
+from genres import clean_genres
 from calculator import calculate_obscurity_stats
-from database import init_database, get_stats
+from database import init_database, get_stats, get_db_connection
+from download_db import ensure_catalogue, MIN_FILMS_WITH_WATCHES
 import os
 
-app = FastAPI(title="Obscuriboxd API", version="1.0.0")
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    await run_in_threadpool(ensure_catalogue)
+    await run_in_threadpool(init_database)
+    yield
+
+
+app = FastAPI(title="Obscuriboxd API", version="1.0.0", lifespan=lifespan)
 app.include_router(profile_router)
 DATA_SOURCE_MARKER = "_obscuriboxd_data_source"
 
@@ -42,39 +55,15 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Initialize database on startup
-@app.on_event("startup")
-async def startup_event():
-    # Try to download database from GitHub if it doesn't exist (BEFORE init)
-    from download_db import download_database_from_github
-    download_database_from_github()
-    
-    # Initialize database (will create schema if needed, or use existing)
-    init_database()
-    stats = get_stats()
-    print(f"💾 Database initialized. Total films: {stats['total_films']}")
-    if stats['total_films'] > 0:
-        print(f"   ✅ Database is ready - films will be pulled from DB when available")
-    else:
-        print(f"   ⚠️  Database is empty - films will be scraped and saved")
-
-
 class AnalyzeRequest(BaseModel):
     username: str
-
-
-class FilmStats(BaseModel):
-    title: str
-    year: int | None
-    rating: float | None
-    popularity: float | None
-    genres: list[str]
 
 
 class AnalyzeResponse(BaseModel):
     username: str
     obscurity_score: float | None
     watch_count_coverage: int
+    oldest_catalogue_entry: str | None = None
     score_range: list[float] | None = None
     total_films: int
     average_rating: float | None
@@ -104,51 +93,35 @@ async def health():
 
 
 @app.get("/stats")
-async def database_stats():
+def database_stats():
     """Get database statistics."""
     return get_stats()
 
 
-@app.get("/debug/fetch")
-async def debug_fetch(url: str, token: str = ""):
-    """
-    Sanity-check the live fetch layer (e.g. from Render's datacenter IP).
-    Gated behind the DEBUG_TOKEN env var. Only letterboxd.com URLs are allowed.
-
-    Example: /debug/fetch?url=https://letterboxd.com/films/popular/page/1/&token=...
-    """
-    import time
-    from scraper import fetch_with_cloudflare_bypass
-
-    expected = os.getenv("DEBUG_TOKEN")
-    if not expected or token != expected:
-        raise HTTPException(status_code=403, detail="Forbidden")
-    if not url.startswith("https://letterboxd.com/"):
-        raise HTTPException(status_code=400, detail="Only letterboxd.com URLs are allowed")
-
-    start = time.time()
+@app.get("/ready")
+def readiness(response: Response):
+    """Check the actual scoring data, not just the HTTP process."""
+    response.headers["Cache-Control"] = "no-store"
     try:
-        html = await fetch_with_cloudflare_bypass(url)
-        return {
-            "ok": True,
-            "url": url,
-            "length": len(html),
-            "elapsed_s": round(time.time() - start, 2),
-            "preview": html[:200],
-        }
-    except Exception as e:
-        return {
-            "ok": False,
-            "url": url,
-            "error": str(e),
-            "elapsed_s": round(time.time() - start, 2),
-        }
+        with get_db_connection() as db:
+            row = db.execute("""
+                SELECT count(*) AS measured, max(updated_at) AS newest,
+                       count(CASE WHEN julianday(updated_at) < julianday('now') - 90
+                                   OR julianday(updated_at) IS NULL THEN 1 END) AS older_than_90_days,
+                       round(julianday('now') - julianday(max(updated_at)), 1) AS age_days
+                FROM films WHERE typeof(letterboxd_watches) = 'integer' AND letterboxd_watches > 0
+            """).fetchone()
+    except sqlite3.Error:
+        raise HTTPException(503, "Catalogue unavailable")
+    if row["measured"] < MIN_FILMS_WITH_WATCHES:
+        raise HTTPException(503, "Insufficient catalogue data")
+    return {"status": "ready", "catalogue": dict(row),
+            "refresh_overdue": row["age_days"] is None or row["age_days"] > 14}
 
 
 @app.get("/films")
-async def list_films(limit: int = 50, offset: int = 0):
+def list_films(limit: int = Query(50, ge=1, le=500), offset: int = Query(0, ge=0)):
     """List films in the database."""
-    from database import get_db_connection
     import json
     
     with get_db_connection() as conn:
@@ -180,7 +153,7 @@ async def list_films(limit: int = 50, offset: int = 0):
             }
             if row['genres']:
                 try:
-                    film['genres'] = json.loads(row['genres'])
+                    film['genres'] = clean_genres(json.loads(row['genres']))
                 except:
                     film['genres'] = []
             if row['production_countries']:
@@ -204,11 +177,45 @@ def import_films(request: ImportRequest, response: Response):
     return analyze_export(request)
 
 
+# The upstream function times out after 110 seconds. Include queue time and
+# any direct retry in the same budget, with room to score and return the result.
+LOOKUP_SECONDS = 100
+MAX_ACTIVE_PROFILES = 8
+_pending: dict[str, asyncio.Task] = {}
+
+
+async def _collect(username: str):
+    raw = await request_films(username)
+    if raw:
+        return await run_in_threadpool(enrich_from_catalogue, raw, "full_scrape")
+    return await get_user_films(username)
+
+
+async def shared_lookup(username: str):
+    """Bound concurrent work, including direct lookups while the worker is offline."""
+    task = _pending.get(username)
+    if task is None:
+        if len(_pending) >= MAX_ACTIVE_PROFILES:
+            raise HTTPException(503, "Too many profiles are loading. Try again in a moment.")
+        task = asyncio.create_task(asyncio.wait_for(_collect(username), LOOKUP_SECONDS))
+        _pending[username] = task
+
+        def finished(done):
+            _pending.pop(username, None)
+            if not done.cancelled():
+                done.exception()  # Consume failures even if the last caller disconnected.
+
+        task.add_done_callback(finished)
+    # The calculator only reads the shared rows. No history is retained after completion.
+    return await asyncio.shield(task)
+
+
 @app.post("/analyze", response_model=AnalyzeResponse)
-async def analyze_user(request: AnalyzeRequest):
+async def analyze_user(request: AnalyzeRequest, response: Response):
     """
     Analyze a Letterboxd user's film taste and calculate obscurity score.
     """
+    response.headers["Cache-Control"] = "no-store"
     username = request.username.strip().lower()
     
     if not username:
@@ -218,15 +225,7 @@ async def analyze_user(request: AnalyzeRequest):
         raise HTTPException(status_code=400, detail="Please enter a Letterboxd username.")
 
     try:
-        # Prefer complete hosted data when configured. Discard incomplete
-        # responses and retain the existing helper and direct fallback paths.
-        raw = await hosted_films(username)
-        if not raw:
-            raw = await request_films(username)
-        if raw:
-            films = enrich_from_catalogue(raw, "full_scrape")
-        else:
-            films = await get_user_films(username)
+        films = await shared_lookup(username)
 
         if not films:
             raise HTTPException(
@@ -234,17 +233,8 @@ async def analyze_user(request: AnalyzeRequest):
                 detail=f"No films found for user '{username}'. Make sure the profile is public."
             )
         
-        # Step 2: Calculate obscurity score and stats (all data comes from Letterboxd)
-        print(f"📊 Calculating stats for {len(films)} films...")
-        try:
-            stats = calculate_obscurity_stats(films, username)
-            print(f"✅ Stats calculated successfully")
-        except Exception as calc_error:
-            print(f"❌ Calculator error: {calc_error}")
-            import traceback
-            print(f"Calculator traceback:\n{traceback.format_exc()}")
-            raise
-        
+        stats = await run_in_threadpool(calculate_obscurity_stats, films, username)
+
         # Determine the data source from markers set by the scraper.
         data_source = "full_scrape"
         for f in films:
@@ -255,25 +245,23 @@ async def analyze_user(request: AnalyzeRequest):
 
         data_notes = {
             "rss_fallback": "The full profile was unavailable, so only recent RSS films were analyzed.",
-            "partial_scrape": "Only part of your Letterboxd profile loaded. This score uses the films we could retrieve.",
+            "partial_scrape": "Only part of your Letterboxd profile loaded. A score requires the full history.",
         }
         stats["data_source"] = data_source
         stats["is_partial_data"] = data_source != "full_scrape"
         stats["data_note"] = data_notes.get(data_source)
 
-        print(f"📤 Returning stats: obscurity_score={stats.get('obscurity_score')}, total_films={stats.get('total_films')}")
+        if stats["is_partial_data"]:
+            stats.update(obscurity_score=None, score_range=None)
         return stats
-        
+
     except HTTPException:
         raise
+    except asyncio.TimeoutError:
+        raise HTTPException(504, "Profile lookup timed out. Try again or use your export.")
     except Exception as e:
-        # Log the error with traceback for debugging
-        import traceback
+        logging.getLogger(__name__).warning("Profile analysis failed (%s)", type(e).__name__)
         error_msg = str(e)
-        error_traceback = traceback.format_exc()
-        print(f"Error analyzing user {username}: {error_msg}")
-        print(f"Traceback:\n{error_traceback}")
-        
         error_lower = error_msg.lower()
         if "not found" in error_lower:
             raise HTTPException(status_code=404, detail=f"User '{username}' not found. Check the username and that the profile is public.")

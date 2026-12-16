@@ -10,11 +10,11 @@ const faqs = [
   },
   {
     question: 'Do I need a public profile?',
-    answer: 'Username searches require a public profile. If yours is private, you can import your Letterboxd export instead.',
+    answer: 'Username searches require a public profile. You can also analyze your Letterboxd export in your browser, even when username lookup is offline.',
   },
   {
     question: 'How does a username lookup work?',
-    answer: 'Our server or the site operator’s Mac uses the username to read public films and ratings. You never need to share your login. If we only get part of your history, we flag the history as partial.',
+    answer: 'Our server or the site operator’s Mac uses the username to read public films and ratings. You never need to share your login. Recent complete results show when they were checked. If only a partial history is available, we show a preview without a score.',
   },
   {
     question: 'Can I share my results?',

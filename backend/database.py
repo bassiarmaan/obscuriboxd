@@ -4,6 +4,7 @@ Uses SQLite for simplicity (can be upgraded to PostgreSQL for production).
 """
 
 import sqlite3
+from genres import clean_genres
 import json
 from typing import Optional, List, Dict
 from contextlib import contextmanager
@@ -162,6 +163,8 @@ def film_to_dict(row: sqlite3.Row) -> Dict:
     # Letterboxd data
     if row['letterboxd_watches'] is not None:
         film['letterboxd_watches'] = row['letterboxd_watches']
+        if 'updated_at' in row.keys() and row['updated_at']:
+            film['catalogue_date'] = row['updated_at'][:10]
     if row['letterboxd_likes'] is not None:
         film['letterboxd_likes'] = row['letterboxd_likes']
     if row['letterboxd_lists'] is not None:
@@ -194,7 +197,7 @@ def film_to_dict(row: sqlite3.Row) -> Dict:
         film['director'] = row['director']
     if row['genres']:
         try:
-            film['genres'] = json.loads(row['genres'])
+            film['genres'] = clean_genres(json.loads(row['genres']))
         except json.JSONDecodeError:
             film['genres'] = []
     else:

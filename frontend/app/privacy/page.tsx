@@ -39,13 +39,13 @@ export default function PrivacyPage() {
                   <li>Your list of watched films</li>
                   <li>Your film ratings (if public or included in your import)</li>
                 </ul>
-                <p className="mt-2">For public profile lookups, our server may send the username to API.SH when enabled or to the site operator’s Mac to retrieve public films and ratings. This step uses no login credentials, cookies from your browser or export files.</p>
-                <p className="mt-2">If you choose an export, your browser reads watched.csv and, when available, ratings.csv. Only film titles, years, slugs and ratings are sent for analysis. The archive stays on your device.</p>
+                <p className="mt-2">For public profile lookups, our server may send the username to the site operator’s Mac to retrieve public films and ratings. This step uses no login credentials, cookies from your browser or export files.</p>
+                <p className="mt-2">If you choose an export, your browser reads watched.csv and, when available, ratings.csv. The website downloads a film catalogue and calculates your score locally. It does not upload the export or its rows. Your browser may request poster images for the films shown.</p>
               </Section>
 
               <Section title="Data Storage">
                 <p>
-                  We process film lists to calculate results. Service logs may include the public username and details about the request.
+                  For public username searches we may cache the result, including the username and highlighted titles, for up to 24 hours. We reuse it for 15 minutes and may show a dated copy if an update fails. We do not cache raw watch histories or file imports. Service logs may include the public username and details about the request.
                 </p>
               </Section>
 

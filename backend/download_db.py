@@ -1,109 +1,110 @@
-"""
-Download films_complete.db from GitHub if it doesn't exist or is incomplete.
-This runs on startup to ensure the database is available on Render.
-"""
+"""Verify and install a complete film catalogue before opening it for writes."""
 
-import os
+from contextlib import closing
 import gzip
+import logging
+import os
+from pathlib import Path
 import shutil
 import sqlite3
-import requests
-from pathlib import Path
+import tempfile
+import zlib
 
-MIN_FILMS_WITH_WATCHES = 100  # Minimum expected films with watch counts
+import requests
+
+from database import get_db_path
+
+BUNDLE = Path(__file__).resolve().with_name("films_complete.db.gz")
+GITHUB_URL = "https://raw.githubusercontent.com/bassiarmaan/obscuriboxd/main/backend/films_complete.db.gz"
+MIN_FILMS_WITH_WATCHES = 100
+log = logging.getLogger(__name__)
+
+
+def _inspect(path: Path) -> tuple[int, float | None]:
+    """Check real DB content. Git checkout times are not catalogue versions."""
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+        if db.execute("PRAGMA integrity_check").fetchone() != ("ok",):
+            raise ValueError("Failed SQLite integrity check")
+        count, newest = db.execute("""
+            SELECT COUNT(DISTINCT letterboxd_slug), MAX(julianday(updated_at))
+            FROM films
+            WHERE typeof(letterboxd_watches) = 'integer' AND letterboxd_watches > 0
+              AND length(trim(letterboxd_slug)) > 0 AND length(trim(title)) > 0
+        """).fetchone()
+        if count < MIN_FILMS_WITH_WATCHES:
+            raise ValueError(f"Only {count} films have valid watch counts")
+        return count, newest
+
 
 def check_database_valid(db_path: str) -> bool:
-    """Check if the database has sufficient data."""
-    if not os.path.exists(db_path):
-        return False
-    
     try:
-        conn = sqlite3.connect(db_path)
-        cursor = conn.cursor()
-        
-        # Check for films table
-        cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='films'")
-        if not cursor.fetchone():
-            print(f"   ⚠️ Database missing 'films' table")
-            conn.close()
-            return False
-        
-        # Check for films with watch counts
-        cursor.execute("SELECT COUNT(*) FROM films WHERE letterboxd_watches IS NOT NULL AND letterboxd_watches > 0")
-        films_with_watches = cursor.fetchone()[0]
-        conn.close()
-        
-        print(f"   📊 Database has {films_with_watches} films with watch counts")
-        
-        if films_with_watches < MIN_FILMS_WITH_WATCHES:
-            print(f"   ⚠️ Database has insufficient data (need at least {MIN_FILMS_WITH_WATCHES})")
-            return False
-        
+        _inspect(Path(db_path).resolve())
         return True
-    except Exception as e:
-        print(f"   ⚠️ Error checking database: {e}")
+    except (OSError, sqlite3.Error, ValueError):
         return False
+
+
+def _restore(archive: Path, destination: Path, current=None):
+    # On the destination filesystem so publication is a single atomic rename.
+    with tempfile.TemporaryDirectory(dir=destination.parent) as temp:
+        candidate = Path(temp) / "candidate.db"
+        with gzip.open(archive, "rb") as source, candidate.open("wb") as out:
+            shutil.copyfileobj(source, out)
+            out.flush()
+            os.fsync(out.fileno())
+
+        count, newest = _inspect(candidate)
+        if current:
+            old_count, old_newest = current
+            if newest is None or old_newest is None or newest <= old_newest:
+                return
+            if count < old_count:
+                log.warning("Keeping existing catalogue with more measured films")
+                return
+        # A WAL or journal belonging to the previous database cannot be safely
+        # paired with another file, even after a successful atomic rename.
+        if any(Path(str(destination) + suffix).exists() for suffix in ("-wal", "-shm", "-journal")):
+            raise OSError("Refusing to replace a catalogue with SQLite sidecar files")
+        os.replace(candidate, destination)
+        log.info("Installed catalogue with %d measured films", count)
+
+
+def ensure_catalogue():
+    """Prefer the shipped archive, keep a good local copy, fail closed otherwise."""
+    destination = Path(get_db_path()).resolve()
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    current = None
+    if destination.exists():
+        try:
+            current = _inspect(destination)
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            log.warning("Existing catalogue is unusable: %s", exc)
+
+    try:
+        _restore(BUNDLE, destination, current)
+        return
+    except (OSError, EOFError, zlib.error, sqlite3.Error, ValueError) as exc:
+        log.warning("Could not install bundled catalogue: %s", exc)
+        if current:
+            return
+
+    try:
+        with tempfile.TemporaryDirectory(dir=destination.parent) as temp:
+            archive = Path(temp) / "download.db.gz"
+            with requests.get(GITHUB_URL, stream=True, timeout=(5, 30)) as response:
+                response.raise_for_status()
+                with archive.open("wb") as out:
+                    for chunk in response.iter_content(chunk_size=65536):
+                        out.write(chunk)
+            _restore(archive, destination)
+    except (OSError, EOFError, zlib.error, sqlite3.Error, ValueError, requests.RequestException) as exc:
+        raise RuntimeError("No usable film catalogue. Cannot start with an empty database.") from exc
+
 
 def download_database_from_github():
-    """Download and decompress database from GitHub if it doesn't exist or is incomplete."""
-    db_path = os.getenv("DB_PATH", os.path.join(os.path.dirname(os.path.abspath(__file__)), "films_complete.db"))
-    db_gz_path = db_path + ".gz"
-    
-    # Check if database exists AND has sufficient data
-    print(f"🔍 Checking database at {db_path}...")
-    if os.path.exists(db_path):
-        if check_database_valid(db_path):
-            print(f"✅ Database is valid and ready")
-            return
-        else:
-            print(f"🔄 Database exists but is incomplete - will re-download")
-            # Remove the incomplete database
-            os.remove(db_path)
-    
-    # GitHub raw URL
-    github_url = "https://raw.githubusercontent.com/bassiarmaan/obscuriboxd/main/backend/films_complete.db.gz"
-    
-    print(f"📥 Downloading database from GitHub...")
-    
-    try:
-        # Download the compressed file
-        response = requests.get(github_url, stream=True, timeout=60)
-        response.raise_for_status()
-        
-        # Save to temporary location
-        with open(db_gz_path, 'wb') as f:
-            for chunk in response.iter_content(chunk_size=8192):
-                f.write(chunk)
-        
-        print(f"✅ Downloaded {os.path.getsize(db_gz_path) / (1024*1024):.1f} MB")
-        
-        # Decompress
-        print(f"🗜️  Decompressing database...")
-        with gzip.open(db_gz_path, 'rb') as f_in:
-            with open(db_path, 'wb') as f_out:
-                shutil.copyfileobj(f_in, f_out)
-        
-        # Remove compressed file
-        os.remove(db_gz_path)
-        
-        print(f"✅ Database ready at {db_path} ({os.path.getsize(db_path) / (1024*1024):.1f} MB)")
-        
-        # Verify the downloaded database
-        if check_database_valid(db_path):
-            print(f"✅ Downloaded database verified successfully!")
-        else:
-            print(f"⚠️ Downloaded database may be incomplete")
-        
-    except requests.exceptions.RequestException as e:
-        print(f"⚠️  Could not download database from GitHub: {e}")
-        print(f"   The app will start with an empty database and build it over time.")
-    except Exception as e:
-        print(f"⚠️  Error setting up database: {e}")
-        # Clean up partial files
-        if os.path.exists(db_gz_path):
-            os.remove(db_gz_path)
-        if os.path.exists(db_path):
-            os.remove(db_path)
+    """Compatibility entry point for existing bootstrap scripts."""
+    ensure_catalogue()
+
 
 if __name__ == "__main__":
-    download_database_from_github()
+    ensure_catalogue()

@@ -146,7 +146,7 @@ def calculate_obscurity_stats(films: list[dict], username: str) -> dict:
     country_counts = Counter()
     for film in films:
         country_counts.update(film.get('production_countries', []))
-    country_breakdown = dict(country_counts.most_common(10))
+    country_breakdown = dict(country_counts.most_common())
     
     # Director breakdown
     director_counts = Counter()
@@ -184,6 +184,7 @@ def calculate_obscurity_stats(films: list[dict], username: str) -> dict:
         "username": username,
         "obscurity_score": round(obscurity_score, 1) if obscurity_score is not None else None,
         "watch_count_coverage": len(counts),
+        "oldest_catalogue_entry": min((f["catalogue_date"] for f in ranked if f.get("catalogue_date")), default=None),
         "score_range": _bounds(counts, len(films) - len(counts), bonus),
         "total_films": len(films),
         "average_rating": round(average_rating, 2) if average_rating else None,

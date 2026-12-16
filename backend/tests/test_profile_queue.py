@@ -42,7 +42,7 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_offline_and_invalid_token(self):
         self.assertIsNone(await q.request_films("user"))
-        for url in ("/worker/claim", "/worker/result"):
+        for url in ("/worker/claim", "/worker/result", "/worker/ack"):
             for value in ("", "Bearer invalid"):
                 r = await self.client.post(url, headers={"Authorization": value}, json={})
                 self.assertEqual(r.status_code, 401)
@@ -113,3 +113,31 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await request)[0]["slug"], FILM["slug"])
         with patch.object(q, "RECONNECT_SECONDS", .03):
             self.assertIsNone(await q.request_films("gone"))
+
+    async def test_dead_poll_releases_every_caller(self):
+        self.client.headers["X-Worker-Ack"] = "1"
+        with patch.object(q, "ACK_SECONDS", .04):
+            listener = await self.listener()
+            a = asyncio.create_task(q.request_films("first"))
+            claim = (await listener).json()
+            self.assertTrue(claim["ack_required"])
+            b = asyncio.create_task(q.request_films("queued"))
+            c = asyncio.create_task(q.request_films("first"))
+            self.assertEqual(await asyncio.wait_for(asyncio.gather(a, b, c), .3), [None] * 3)
+        expired = await self.client.post("/worker/ack", json={"id": claim["id"]})
+        self.assertEqual(expired.status_code, 409)
+        self.assertIsNone(await q.request_films("offline"))
+
+    async def test_ack_extends_to_job_deadline(self):
+        self.client.headers["X-Worker-Ack"] = "1"
+        with patch.object(q, "ACK_SECONDS", .05):
+            listener = await self.listener()
+            waiter = asyncio.create_task(q.request_films("first"))
+            job = {"id": (await listener).json()["id"]}
+            payload = dict(job, films=[FILM])
+            self.assertEqual((await self.client.post("/worker/result", json=payload)).status_code, 409)
+            self.assertEqual((await self.client.post("/worker/ack", json=job)).status_code, 204)
+            self.assertEqual((await self.client.post("/worker/ack", json=job)).status_code, 409)
+            await asyncio.sleep(.08)
+            self.assertEqual((await self.client.post("/worker/result", json=payload)).status_code, 200)
+            self.assertEqual((await waiter)[0]["slug"], FILM["slug"])

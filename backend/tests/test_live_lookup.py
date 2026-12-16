@@ -32,8 +32,7 @@ class LookupTests(TestCase):
             dict(slug='two', title='Two', year=2000),
             dict(slug='three', title='Three', year=2024, letterboxd_watches=1808),
         ]
-        with patch.object(main, 'hosted_films', return_value=None), \
-                patch.object(main, 'request_films', return_value=raw), \
+        with patch.object(main, 'request_films', return_value=raw), \
                 patch('scraper.get_films_by_slugs', return_value={}):
             result = TestClient(main.app).post('/analyze', json={'username': 'viewer'}).json()
         self.assertEqual(result['total_films'], 3)

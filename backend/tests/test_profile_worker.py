@@ -57,7 +57,26 @@ class WorkerTest(unittest.TestCase):
     def test_idle(self):
         self.claim.status_code = 204
         worker.process_one(self.session)
-        self.session.post.assert_called_once_with(worker.BASE + "/claim", timeout=35, allow_redirects=False)
+        self.session.post.assert_called_once_with(
+            worker.BASE + "/claim", headers={"X-Worker-Ack": "1"}, timeout=35, allow_redirects=False
+        )
+
+    def test_acknowledge_before_fetch(self):
+        self.claim.json.return_value["ack_required"] = True
+        self.session.post.side_effect = [self.claim, Mock(status_code=204), Mock(status_code=200)]
+        self.fetch.return_value = ([], "full_scrape")
+        self.result()
+        self.assertEqual(self.session.post.call_args_list[1].args, (worker.BASE + "/ack",))
+        self.assertEqual(self.session.post.call_args_list[1].kwargs, {
+            "json": {"id": "abc-123"}, "timeout": 4, "allow_redirects": False
+        })
+        self.fetch.assert_awaited_once()
+
+    def test_expired_ack_does_not_fetch(self):
+        self.claim.json.return_value["ack_required"] = True
+        self.session.post.side_effect = [self.claim, Mock(status_code=409)]
+        with self.assertRaises(RuntimeError):
+            worker.process_one(self.session)
         self.fetch.assert_not_awaited()
 
     def test_no_redirect(self):
