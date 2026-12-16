@@ -11,6 +11,8 @@ import time
 
 import requests
 
+from recent_counts import RecentCounts
+
 with redirect_stdout(None), redirect_stderr(None):
     from database import get_db_path
     from scraper import get_user_film_list, LetterboxdClient, parse_stats_html
@@ -22,9 +24,8 @@ FIELDS = ("title", "year", "slug", "user_rating")
 
 
 # Public film metadata only. The polling loop processes one job at a time.
-_counts: dict[str, tuple[float, int]] = {}
+_counts = RecentCounts(Path(__file__).with_name("logs") / "recent-counts.json")
 MAX_LOOKUPS = 24
-CACHE_LIMIT = 4096
 RENEW_INTERVAL = 6
 
 
@@ -79,8 +80,8 @@ async def fill_missing_counts(films):
         if slug in known:
             continue
         cached = _counts.get(slug)
-        if cached and cached[0] > time.monotonic():
-            film["letterboxd_watches"] = cached[1]
+        if cached is not None:
+            film["letterboxd_watches"] = cached
         elif len(pending) < MAX_LOOKUPS:
             pending.append(slug)
 
@@ -101,13 +102,10 @@ async def fill_missing_counts(films):
                 failure("counts-unavailable")
                 return
             count = parse_stats_html(html).get("letterboxd_watches")
-            if count is None:
+            if type(count) is not int or not 0 <= count <= 10_000_000_000:
                 continue
             candidates[slug]["letterboxd_watches"] = count
-            _counts.pop(slug, None)
-            if len(_counts) >= CACHE_LIMIT:
-                _counts.pop(next(iter(_counts)))
-            _counts[slug] = (time.monotonic() + 86400, count)
+            _counts.record(slug, count)
 
 
 async def profile(username):
@@ -213,6 +211,10 @@ def process_one(session):
 
 def main():
     configure_failure_log()
+    try:
+        _counts.load()
+    except (OSError, ValueError, RecursionError):
+        failure("count-cache-unavailable")
     with requests.Session() as session:
         session.trust_env = False
         delay = 1
@@ -227,6 +229,11 @@ def main():
             except Exception:
                 failure("poll-error")
                 delay = min(60, delay * 2)
+            # The cache is optional. Persist outside the active job deadline.
+            try:
+                _counts.flush()
+            except OSError:
+                failure("count-cache-write")
             time.sleep(delay)
 
 

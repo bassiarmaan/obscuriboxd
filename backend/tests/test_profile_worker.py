@@ -1,5 +1,7 @@
 from contextlib import redirect_stderr, redirect_stdout
 import io
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 
@@ -136,7 +138,7 @@ class CountsTest(unittest.IsolatedAsyncioTestCase):
         self.films = [{"slug": s} for s in ("known", "unknown", "other", "../bad")]
         for target, name, value in [
             (worker, "known_slugs", Mock(return_value={"known"})),
-            (worker, "_counts", {}),
+            (worker, "_counts", worker.RecentCounts()),
             (worker, "LetterboxdClient", Mock()),
         ]:
             p = patch.object(target, name, value)
@@ -163,14 +165,29 @@ class CountsTest(unittest.IsolatedAsyncioTestCase):
             "https://letterboxd.com/csi/film/unknown/stats/", single_attempt=True
         )
 
+    async def test_restart_reuses_verified_counts_without_any_network(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "snapshot.json"
+            worker._counts = worker.RecentCounts(path)
+            await worker.fill_missing_counts([{"slug": "replay", "user_rating": 4.0}])
+            worker._counts.flush()
+            worker._counts = worker.RecentCounts(path)
+            worker._counts.load()
+            self.client.fetch.reset_mock()
+            sample = [{"slug": "replay", "user_rating": 2.0}]
+            await worker.fill_missing_counts(sample)
+            self.client.fetch.assert_not_awaited()
+            self.assertEqual(sample, [{"slug": "replay", "user_rating": 2.0, "letterboxd_watches": 1234}])
+
     async def test_denial_stops_all_followup(self):
         self.client.fetch.side_effect = Exception("HTTP 429 error")
         await worker.fill_missing_counts(self.films)
         self.client.fetch.assert_awaited_once()
-        self.assertFalse(worker._counts)
+        self.assertFalse(worker._counts.rows)
 
     async def test_expired_cache_and_bad_slug(self):
-        worker._counts["unknown"] = (0, 3)
+        with patch("recent_counts.time.time", return_value=0):
+            worker._counts.record("unknown", 3)
         await worker.fill_missing_counts([self.films[1], self.films[3]])
         self.client.fetch.assert_awaited_once()
         self.assertEqual(self.films[1]["letterboxd_watches"], 1234)
