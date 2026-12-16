@@ -4,6 +4,8 @@
 
 Render shares concurrent requests for the same username and limits work to eight distinct profiles at once. It first checks for an authorized worker. If that worker is unavailable or returns no complete list, Render attempts a direct lookup within the remaining time budget. A partial list or RSS feed supports a preview only. The frontend may show a cached complete summary instead, as described in the [README](../README.md).
 
+When a visitor explicitly waits, the browser sends `resume: true` to the Vercel route. The route checks for fresh cached data, then forwards the flag to Render. Render returns HTTP 202 without contacting Letterboxd when the worker cannot accept a new job and there is no matching request underway. If an actual lookup fails, the wait stops. The browser retains the wait state only in the active page. It makes at most ten checks over 30 minutes, with increasing delays and no checks from a hidden or offline tab. Cancelling stops future checks. A job already started can complete on the server.
+
 ## Optional Mac worker
 
 The operator's Mac runs `profile_worker.py` as an outbound HTTPS client. It receives public usernames and returns complete lists of titles, years, slugs and ratings, plus any watch counts it can verify within budget. It never needs a Letterboxd password. The worker caches some public film counts in memory. Browser imports run independently.
@@ -44,5 +46,7 @@ From `backend`, rebuild just the browser asset from the compressed database with
 ```bash
 OBSCURIBOXD_AUTO_PUSH=0 ./refresh_and_push.sh
 ```
+
+If the push fails after the job commits, it records the generated revision, its parent and an origin fingerprint in a Git-private `obscuriboxd-weekly.pending` file. The next scheduled run can retry that exact catalogue update, or recognize it was accepted despite a lost response. Unrelated edits in the index, a different branch or remote, edited catalogue files and unrelated commits block recovery.
 
 Review the generated files before publishing them together. Resolve any unpublished edits or pending commits before the next automated run.

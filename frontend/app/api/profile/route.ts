@@ -20,18 +20,30 @@ export async function POST(request: Request) {
   } catch {
     // A missing runtime cache must not prevent a live lookup.
   }
-  const result = await lookup(username, input.refresh === true, cache, async () => {
+  const resume = input.resume === true
+  const result = await lookup(username, !resume && input.refresh === true, cache, async () => {
     const origin = process.env.NEXT_PUBLIC_API_URL || 'http://127.0.0.1:8000'
     const response = await fetch(origin + '/analyze', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(110000),
-      body: JSON.stringify({ username }),
+      body: JSON.stringify({ username, resume }),
     })
+    if (response.status === 202 && resume) {
+      return { status: 202, body: { detail: 'Waiting for a full profile.' } }
+    }
+    if (response.status === 403 || response.status === 404) {
+      const error = await response.json().catch(() => null)
+      return { status: response.status, body: {
+        detail: typeof error?.detail === 'string' ? error.detail : 'Profile unavailable.',
+      } }
+    }
     const body = await response.json()
     if (response.ok && (body?.username !== username || !Number.isInteger(body.total_films))) {
       throw new Error('Unexpected result')
     }
     return { status: response.status, body }
   })
-  return Response.json(result.body, { status: result.status, headers })
+  return Response.json(result.body, {
+    status: result.status, headers: result.status === 202 ? { ...headers, 'Retry-After': '15' } : headers,
+  })
 }

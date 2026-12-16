@@ -22,7 +22,7 @@ function fixture() {
   }
   let time = 0
   return {
-    cache, saved,
+    cache, saved, now: () => time,
     tick(ms) { time += ms },
     load(value, refresh = false) {
       return lookup('viewer', refresh, cache, async () => value, () => time)
@@ -93,4 +93,19 @@ test('partial sources never display a score, even if the partial flag disagrees'
     assert.match(body.data_note, /need the full history/)
     assert.equal(f.saved.size, 0)
   }
+})
+
+test('a waiting request neither extends nor replaces a cached result', async () => {
+  const f = fixture()
+  await f.load(full)
+  f.tick(15 * 60 * 1000)
+  const waiting = { status: 202, body: { detail: 'Waiting' } }
+  assert.deepEqual(await f.load(waiting), waiting)
+  assert.equal(f.saved.size, 1)
+  f.tick(24 * 3600 * 1000 - 15 * 60 * 1000 - 1000)
+  const expired = await lookup('viewer', false, f.cache, async () => {
+    f.tick(1500)
+    return error(503)
+  }, f.now)
+  assert.equal(expired.status, 503)
 })

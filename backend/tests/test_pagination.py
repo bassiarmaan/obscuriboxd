@@ -51,3 +51,40 @@ class InteractivePagination(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(Exception, 'not found'):
                 await scraper.get_user_film_list('member', interactive=True)
             rss.assert_not_awaited()
+
+    async def test_mixed_posters_keep_ratings_local(self):
+        self.client.fetch.return_value = """
+        <ul class="poster-list">
+          <li><div data-target-link="/film/one/" data-item-name="One (1991)"></div></li>
+          <li data-film-slug="two">
+            <p class="poster-viewingdata"><span class="rating rated-7"></span></p>
+          </li>
+          <li><a href="/film/three/"><img alt="Poster for Three (1993)"></a><p>★★½</p></li>
+        </ul>
+        <div class="pagination"><div class="paginate-disabled"><span class="next">Older</span></div></div>
+        <aside><a href="/film/unrelated/">Other</a></aside>"""
+        films, source = await scraper.get_user_film_list("member", interactive=True)
+        self.assertEqual(source, "full_scrape")
+        self.assertEqual([f["slug"] for f in films], ["one", "two", "three"])
+        self.assertEqual([f["user_rating"] for f in films], [None, 3.5, 2.5])
+        self.assertEqual(films[-1]["year"], 1993)
+        self.assertEqual(self.client.fetch.await_count, 1)
+
+    async def test_missing_or_duplicate_poster_is_partial_even_on_last_page(self):
+        for extra in ["", '<div data-film-slug="one"></div>']:
+            with self.subTest(extra=extra):
+                self.client.fetch.return_value = f"""
+                <ul class="grid">
+                  <li class="griditem"><div data-target-link="/film/one/"></div></li>
+                  <li class="griditem">{extra}</li>
+                </ul>
+                <div class="pagination">
+                  <div class="paginate-disabled"><span class="next">Older</span></div>
+                </div>"""
+                films, source = await scraper.get_user_film_list("member", interactive=True)
+                self.assertEqual(source, "partial_scrape")
+                self.assertEqual([f["slug"] for f in films], ["one"])
+
+    def test_navigation_links_are_not_watched_films(self):
+        html = '<title>Letterboxd films</title><nav><a href="/film/other/">Other</a></nav>'
+        self.assertEqual(scraper.parse_films_page(html), [])

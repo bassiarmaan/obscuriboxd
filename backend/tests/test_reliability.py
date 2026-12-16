@@ -69,3 +69,42 @@ class ReadinessTests(unittest.TestCase):
                 fresh = client.get("/ready").json()
                 self.assertFalse(fresh["refresh_overdue"])
                 self.assertEqual(fresh["catalogue"]["measured"], 1)
+
+
+class WaitForProfileTests(unittest.TestCase):
+    def test_unavailable_or_saturated_only_signals_wait(self):
+        client = TestClient(main.app)
+        with patch.object(main, "request_films") as worker, patch.object(main, "get_user_films") as direct:
+            for waiting, capacity in [(False, 8), (True, 0)]:
+                with patch.object(main, "worker_waiting", return_value=waiting), \
+                     patch.object(main, "MAX_ACTIVE_PROFILES", capacity):
+                    r = client.post("/analyze", json={"username": "viewer", "resume": True})
+                    self.assertEqual(r.status_code, 202)
+                    self.assertEqual(r.headers["cache-control"], "no-store")
+                    self.assertEqual(r.headers["retry-after"], "15")
+            self.assertEqual(client.post("/analyze", json={"username":"../invalid","resume":True}).status_code, 400)
+            worker.assert_not_awaited()
+            direct.assert_not_awaited()
+
+    def test_wait_stops_after_one_unsuccessful_attempt(self):
+        with patch.object(main, "worker_waiting", return_value=True), \
+             patch.object(main, "request_films", return_value=None) as worker, \
+             patch.object(main, "get_user_films") as direct:
+            r = TestClient(main.app).post("/analyze", json={"username": "viewer", "resume": True})
+        self.assertEqual(r.status_code, 503)
+        worker.assert_awaited_once_with("viewer")
+        direct.assert_not_awaited()
+
+    def test_successful_resume_returns_regular_profile(self):
+        film = {"slug": "one", "title": "First", "year": 2020, "letterboxd_watches": 1748}
+        with patch.object(main, "worker_waiting", return_value=True), \
+             patch.object(main, "request_films", return_value=[film]) as worker, \
+             patch("scraper.get_films_by_slugs", return_value={}), \
+             patch.object(main, "get_user_films") as direct:
+            r = TestClient(main.app).post("/analyze", json={"username": "viewer", "resume": True})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json()["total_films"], 1)
+        self.assertFalse(r.json()["is_partial_data"])
+        self.assertEqual(r.json()["median_watches"], 1748)
+        worker.assert_awaited_once_with("viewer")
+        direct.assert_not_awaited()

@@ -1,5 +1,6 @@
 from fastapi import FastAPI, HTTPException, Response, Query
 from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import JSONResponse
 from contextlib import asynccontextmanager
 import asyncio
 import logging
@@ -8,7 +9,7 @@ from film_import import ImportRequest, analyze_export
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from scraper import enrich_from_catalogue, get_user_films
-from profile_queue import router as profile_router, request_films
+from profile_queue import router as profile_router, request_films, worker_waiting
 import re
 from genres import clean_genres
 from calculator import calculate_obscurity_stats
@@ -57,6 +58,7 @@ app.add_middleware(
 
 class AnalyzeRequest(BaseModel):
     username: str
+    resume: bool = False
 
 
 class AnalyzeResponse(BaseModel):
@@ -184,20 +186,24 @@ MAX_ACTIVE_PROFILES = 8
 _pending: dict[str, asyncio.Task] = {}
 
 
-async def _collect(username: str):
+async def _collect(username: str, resume: bool):
     raw = await request_films(username)
     if raw:
         return await run_in_threadpool(enrich_from_catalogue, raw, "full_scrape")
+    if resume:
+        # Once a worker has actually attempted the profile, stop this wait.
+        # Do not repeat the lookup or fetch another recent-activity feed.
+        raise HTTPException(503, "The full profile is still unavailable. Try again later or use an export.")
     return await get_user_films(username)
 
 
-async def shared_lookup(username: str):
+async def shared_lookup(username: str, *, resume: bool = False):
     """Bound concurrent work, including direct lookups while the worker is offline."""
     task = _pending.get(username)
     if task is None:
         if len(_pending) >= MAX_ACTIVE_PROFILES:
             raise HTTPException(503, "Too many profiles are loading. Try again in a moment.")
-        task = asyncio.create_task(asyncio.wait_for(_collect(username), LOOKUP_SECONDS))
+        task = asyncio.create_task(asyncio.wait_for(_collect(username, resume), LOOKUP_SECONDS))
         _pending[username] = task
 
         def finished(done):
@@ -225,7 +231,13 @@ async def analyze_user(request: AnalyzeRequest, response: Response):
         raise HTTPException(status_code=400, detail="Please enter a Letterboxd username.")
 
     try:
-        films = await shared_lookup(username)
+        if request.resume and username not in _pending:
+            if not worker_waiting() or len(_pending) >= MAX_ACTIVE_PROFILES:
+                return JSONResponse(
+                    status_code=202, content={"detail": "Waiting for a full profile."},
+                    headers={"Cache-Control": "no-store", "Retry-After": "15"},
+                )
+        films = await shared_lookup(username, resume=request.resume)
 
         if not films:
             raise HTTPException(

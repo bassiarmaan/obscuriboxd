@@ -54,7 +54,9 @@ export async function lookup(
     await store?.delete(key).catch(() => {})
     return { status: 200, body: { ...result.body, obscurity_score: null } }
   }
-  if (previous && (result.status >= 500 || result.status === 429 || result.status === 200)) {
+  // A slow refresh can cross the expiry threshold after the cache read.
+  if (previous && now() - previous.at < keepSeconds * 1000 &&
+      (result.status >= 500 || result.status === 429 || result.status === 200)) {
     return reuse(previous, true)
   }
   // Do not score a preview even if a backend omits or contradicts the partial flag.

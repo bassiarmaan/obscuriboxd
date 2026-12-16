@@ -1,6 +1,7 @@
 'use client'
 
-import { useState } from 'react'
+import { useRef, useState } from 'react'
+import ProfileWait from '@/components/ProfileWait'
 import { motion, AnimatePresence } from 'framer-motion'
 import UsernameInput from '@/components/UsernameInput'
 import ExportImport from '@/components/ExportImport'
@@ -46,12 +47,19 @@ export default function Home() {
   const [results, setResults] = useState<AnalysisResult | null>(null)
   const [error, setError] = useState<string | null>(null)
 
+  const [retryUser, setRetryUser] = useState<string | null>(null)
+  const wait = useRef<{ cancel: () => void }>(null)
+  const cancelWait = () => wait.current?.cancel()
+
   const handleAnalyze = async (username: string, refresh = false) => {
+    cancelWait()
+    setRetryUser(null)
     setIsLoading(true)
     setIsLoadingComplete(false)
     setError(null)
     setResults(null)
 
+    let retryable = true
     try {
       const response = await fetch('/api/profile', {
         signal: AbortSignal.timeout(125000),
@@ -63,6 +71,7 @@ export default function Home() {
       })
 
       if (!response.ok) {
+        retryable = response.status === 429 || response.status >= 500
         const errorData = await response.json().catch(() => ({}))
         throw new Error(typeof errorData?.detail === 'string' ? errorData.detail : 'Profile lookup failed. Try again or import your Letterboxd export.')
       }
@@ -79,6 +88,7 @@ export default function Home() {
       
       setResults(data)
     } catch (err) {
+      if (retryable) setRetryUser(username)
       if (err instanceof TypeError || err instanceof SyntaxError) {
         setError('Unable to load your profile. Check your connection, try again or import your Letterboxd export.')
       } else {
@@ -91,6 +101,8 @@ export default function Home() {
   }
 
   const handleReset = () => {
+    cancelWait()
+    setRetryUser(null)
     setResults(null)
     setError(null)
   }
@@ -162,7 +174,9 @@ export default function Home() {
                 transition={{ delay: 0.2, duration: 0.5 }}
               >
                 <UsernameInput onSubmit={handleAnalyze} disabled={isLoading} />
-                <ExportImport onResult={setResults} expanded={!!error} />
+                <div onChangeCapture={cancelWait}>
+                  <ExportImport onResult={setResults} expanded={!!error} />
+                </div>
               </motion.div>
 
               {/* Error message */}
@@ -179,6 +193,14 @@ export default function Home() {
                   </motion.div>
                 )}
               </AnimatePresence>
+
+              {error && retryUser && (
+                <div className="mt-3 text-sm">
+                  <button type="button" onClick={() => handleAnalyze(retryUser, true)}
+                    className="font-semibold text-lb-green hover:underline">Retry full profile</button>
+                  <ProfileWait ref={wait} username={retryUser} onResult={setResults} />
+                </div>
+              )}
 
               {/* Features */}
               <motion.div
@@ -245,7 +267,10 @@ export default function Home() {
                       Retry full profile
                     </button>
                   </div>
-                  <ExportImport onResult={setResults} />
+                  <ProfileWait ref={wait} username={results.username} onResult={setResults} />
+                  <div onChangeCapture={cancelWait}>
+                    <ExportImport onResult={setResults} />
+                  </div>
                 </div>
               )}
               {results.data_source === 'export' && (

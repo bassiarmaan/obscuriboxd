@@ -333,7 +333,12 @@ async def get_user_film_list(username: str, *, interactive: bool = False) -> tup
 
             print(f"📊 Parsing films from page {page} (HTML length: {len(html)})...")
             soup = BeautifulSoup(html, "lxml")
-            page_films = parse_films_page(html, soup=soup)
+            items = _film_items(soup)
+            page_films = parse_films_page(html, soup=soup, items=items)
+            # A disabled next button proves we reached the last page, not that
+            # we extracted every poster. Count before deduplication.
+            if items and len(items) != len(page_films):
+                incomplete = True
             print(f"   Found {len(page_films)} films on page {page}")
 
             if not page_films:
@@ -950,190 +955,87 @@ async def fetch_with_cloudflare_bypass(url: str, headers: dict = None) -> str:
         return await client.fetch(url)
 
 
-def parse_films_page(html: str, *, soup: BeautifulSoup | None = None) -> list[dict]:
-    """Parse a page of films from Letterboxd's current HTML structure."""
-    if soup is None:
-        soup = BeautifulSoup(html, 'lxml')
+_FILM_COMPONENT = (
+    '[data-target-link*="/film/"], [data-film-slug], [data-item-slug], '
+    '[data-component-class="LazyPoster"], div.film-poster, li.film-detail, '
+    'li img[alt^="Poster for"]'
+)
+_FILM_PATH = re.compile(r"/film/([^/?#\s]+)/?(?:[?#].*)?$")
+
+
+def _film_items(soup):
+    """Keep each poster as one unit, even when a child element is malformed."""
+    items = soup.select(
+        "ul.poster-list > li, ol.poster-list > li, .poster-grid > li, "
+        "ul.grid > li.griditem, li.poster-grid-item, li.poster-container"
+    )
+    if items:
+        return items
+
+    # Alternate page layouts can contain a mixture of legacy and current
+    # posters. Group nested signals by their containing item, in page order.
+    by_item = {}
+    for component in soup.select(_FILM_COMPONENT):
+        item = component.find_parent("li") or component
+        by_item[id(item)] = item
+    return list(by_item.values())
+
+
+def _item_rating(item):
+    rating = item.select_one("span.rating")
+    if rating:
+        for name in rating.get("class", []):
+            match = re.fullmatch(r"rated-([1-9]|10)", name)
+            if match:
+                return int(match[1]) / 2
+    text = rating or item.select_one(".poster-viewingdata, p")
+    if text:
+        stars = text.get_text()
+        value = stars.count("★") + (0.5 if "½" in stars else 0)
+        if 0 < value <= 5:
+            return value
+    return None
+
+
+def parse_films_page(html: str, *, soup: BeautifulSoup | None = None, items=None) -> list[dict]:
+    """Extract at most one film per poster. Ignore unrelated links elsewhere."""
+    if items is None:
+        items = _film_items(soup if soup is not None else BeautifulSoup(html, "lxml"))
     films = []
     seen_slugs = set()
-    
-    # Try multiple selectors as Letterboxd may have changed their structure
-    # Method 1: Elements with data-target-link containing film slug (2025+ structure)
-    film_components = soup.select('[data-target-link*="/film/"]')
-    
-    # Method 2: React component with LazyPoster
-    if not film_components:
-        film_components = soup.select('div.react-component[data-component-class="LazyPoster"]')
-    
-    # Method 3: Alternative selector for film posters
-    if not film_components:
-        film_components = soup.select('li[data-film-slug]')
-    
-    # Method 4: Look for film links in the films list
-    if not film_components:
-        film_components = soup.select('div.film-poster, li.film-detail')
-    
-    # Method 5: Try finding any element with data-item-slug
-    if not film_components:
-        film_components = soup.select('[data-item-slug]')
-    
-    # Method 6: Look for poster images in list items
-    if not film_components:
-        film_components = soup.select('li img[alt^="Poster for"]')
-    
-    for component in film_components:
-        item_name = component.get('data-item-name') or component.get('data-film-name') or ''
-        slug = ''
-        film_id = ''
-        
-        # Method 1: Extract from data-target-link attribute (2025+ structure)
-        target_link = component.get('data-target-link', '')
-        if target_link and '/film/' in target_link:
-            slug_match = re.search(r'/film/([^/]+)/?', target_link)
-            if slug_match:
-                slug = slug_match.group(1)
-                film_id = component.get('data-film-id', '')
-        
-        # Check if this is a poster img element (Method 6)
-        elif component.name == 'img' and component.get('alt', '').startswith('Poster for'):
-            # Extract title and year from alt text: "Poster for Film Name (Year)"
-            alt_text = component.get('alt', '')
-            item_name = alt_text.replace('Poster for ', '')
-            
-            # Find the parent li and look for the film link
-            parent_li = component.find_parent('li')
-            if parent_li:
-                film_link = parent_li.find('a', href=re.compile(r'/film/[^/]+/?$'))
-                if film_link:
-                    href = film_link.get('href', '')
-                    slug_match = re.search(r'/film/([^/]+)/?$', href)
-                    if slug_match:
-                        slug = slug_match.group(1)
-        else:
-            # Original extraction logic for other methods
-            item_name = (component.get('data-item-name', '') or 
-                        component.get('data-film-name', '') or
-                        component.get('title', ''))
-            slug = (component.get('data-item-slug', '') or 
-                   component.get('data-film-slug', ''))
-            film_id = component.get('data-film-id', '')
-            
-            # If we still don't have a slug, try extracting from href or data-target-link
-            if not slug:
-                # Try data-target-link first
-                target_link = component.get('data-target-link', '')
-                if target_link:
-                    slug_match = re.search(r'/film/([^/]+)/?', target_link)
-                    if slug_match:
-                        slug = slug_match.group(1)
-                
-                # Fall back to href
-                if not slug:
-                    link = component.find('a', href=re.compile(r'/film/'))
-                    if link:
-                        href = link.get('href', '')
-                        slug_match = re.search(r'/film/([^/]+)/?', href)
-                        if slug_match:
-                            slug = slug_match.group(1)
-                            if not item_name:
-                                item_name = link.get_text(strip=True) or link.get('title', '')
-        
-        if not slug or slug in seen_slugs:
+    for item in items:
+        slug = title = film_id = ""
+        # Prefer the poster's actual target, then its slug, then a local link.
+        for component in [item, *item.select(_FILM_COMPONENT)]:
+            target = _FILM_PATH.search(component.get("data-target-link", ""))
+            if target:
+                slug = target[1]
+            elif not slug:
+                slug = component.get("data-film-slug") or component.get("data-item-slug") or ""
+            title = title or component.get("data-item-name") or component.get("data-film-name") or ""
+            film_id = film_id or component.get("data-film-id", "")
+
+        if not slug:
+            link = item.find("a", href=_FILM_PATH)
+            if link:
+                slug = _FILM_PATH.search(link["href"])[1]
+                title = title or link.get_text(strip=True) or link.get("title", "")
+        if not slug or slug in seen_slugs or re.search(r"[/#?\s]", slug):
             continue
-        
         seen_slugs.add(slug)
-        
-        # Parse title and year from item_name (e.g., "Wicked: For Good (2025)")
-        title = item_name
-        year = None
-        
-        # Extract year from the end of the title
-        year_match = re.search(r'\((\d{4})\)$', item_name)
-        if year_match:
-            year = int(year_match.group(1))
-            title = item_name[:year_match.start()].strip()
-        
-        # If we still don't have a title, use the slug
+
         if not title:
-            title = slug.replace('-', ' ').title()
-        
-        # Find the rating - look in different places depending on structure
-        user_rating = None
-        
-        # For img-based components, find the parent li and look for rating
-        if component.name == 'img':
-            parent_li = component.find_parent('li')
-            if parent_li:
-                # Look for rating in paragraph following the poster
-                rating_p = parent_li.find('p')
-                if rating_p:
-                    # Count star characters (★ = full star, ½ = half star)
-                    rating_text = rating_p.get_text()
-                    full_stars = rating_text.count('★')
-                    half_stars = rating_text.count('½')
-                    if full_stars > 0 or half_stars > 0:
-                        user_rating = full_stars + (0.5 if half_stars else 0)
-        else:
-            # Original rating extraction
-            viewingdata = component.find_next('p', class_='poster-viewingdata')
-            if viewingdata:
-                rating_span = viewingdata.select_one('span.rating')
-                if rating_span:
-                    rating_class = rating_span.get('class', [])
-                    for cls in rating_class:
-                        if cls.startswith('rated-'):
-                            try:
-                                # rated-6 means 3 stars (rating * 2)
-                                rating_value = int(cls.replace('rated-', ''))
-                                user_rating = rating_value / 2.0
-                            except ValueError:
-                                pass
-        
+            poster = item.select_one('img[alt^="Poster for"]')
+            title = poster["alt"].removeprefix("Poster for ") if poster else item.get("title", "")
+        year = re.search(r"\((\d{4})\)$", title)
         films.append({
-            'title': title,
-            'year': year,
-            'slug': slug,
-            'letterboxd_id': film_id,
-            'letterboxd_url': f"https://letterboxd.com/film/{slug}/" if slug else None,
-            'user_rating': user_rating
+            "title": (title[:year.start()].strip() if year else title) or slug.replace("-", " ").title(),
+            "year": int(year[1]) if year else None,
+            "slug": slug,
+            "letterboxd_id": film_id,
+            "letterboxd_url": f"https://letterboxd.com/film/{slug}/",
+            "user_rating": _item_rating(item),
         })
-    
-    # Debug: Log if no films found but HTML seems valid
-    if not films and html and not is_cloudflare_challenge(html):
-        # Check if this looks like a valid profile page
-        if 'letterboxd' in html.lower() and ('films' in html.lower() or 'watched' in html.lower()):
-            print(f"⚠️  Warning: No films found but page appears valid. HTML length: {len(html)}")
-            # Try to find any film links as last resort
-            all_film_links = soup.select('a[href*="/film/"]')
-            if all_film_links:
-                print(f"   Found {len(all_film_links)} potential film links, trying to extract...")
-                for link in all_film_links[:100]:  # Increased limit
-                    href = link.get('href', '')
-                    # Only match direct film links, not user film pages
-                    slug_match = re.search(r'^/film/([^/]+)/?$', href)
-                    if slug_match:
-                        slug = slug_match.group(1)
-                        if slug not in seen_slugs:
-                            seen_slugs.add(slug)
-                            title_text = link.get_text(strip=True) or link.get('title', '') or slug.replace('-', ' ').title()
-                            year = None
-                            year_match = re.search(r'\((\d{4})\)', title_text)
-                            if year_match:
-                                year = int(year_match.group(1))
-                                title_text = re.sub(r'\s*\(\d{4}\)\s*', '', title_text).strip()
-                            
-                            if not title_text:
-                                title_text = slug.replace('-', ' ').title()
-                            
-                            films.append({
-                                'title': title_text,
-                                'year': year,
-                                'slug': slug,
-                                'letterboxd_id': '',
-                                'letterboxd_url': f"https://letterboxd.com/film/{slug}/",
-                                'user_rating': None
-                            })
-    
     return films
 
 

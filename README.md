@@ -11,6 +11,8 @@
 
 The public profile route can reuse a complete scored summary for 15 minutes. During a failed or partial lookup it can show a dated result up to 24 hours old. A private or missing profile response clears that entry. The cache holds summaries, including film highlights. Raw history, partial responses and imports stay out of the cache.
 
+After a partial result or a temporary lookup error, choose **Wait for full profile** to check again in this tab for up to 30 minutes. Checks pause while the tab is hidden or offline. The tab can pick up a newly cached result or submit one retry when a worker becomes available. Closing the tab or choosing **Cancel wait** stops further checks. This option cannot guarantee a complete profile if the source stays unavailable.
+
 ## Understand the results
 
 A higher score means a more obscure library. The calculation uses the median measured Letterboxd watch count and a small adjustment for international and older films. Films without counts remain in the library totals and contribute available metadata and ratings. They are excluded from the median and rankings. With no measured counts, there is no score.

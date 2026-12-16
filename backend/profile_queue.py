@@ -86,6 +86,11 @@ _last_contact = float("-inf")
 _reconnecting: asyncio.Future | None = None
 
 
+def worker_waiting() -> bool:
+    """Resume requests may only use an open claim. Never build an offline backlog."""
+    return _listener is not None and not _listener.done() and not _jobs
+
+
 async def request_films(username: str) -> list[dict] | None:
     global _reconnecting
     if not re.fullmatch(r"[a-z0-9_]{1,40}", username):
