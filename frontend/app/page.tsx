@@ -175,7 +175,7 @@ export default function Home() {
               >
                 <UsernameInput onSubmit={handleAnalyze} disabled={isLoading} />
                 <div onChangeCapture={cancelWait}>
-                  <ExportImport onResult={setResults} expanded={!!error} />
+                  <ExportImport onResult={setResults} expanded={!!error} initialUsername={retryUser ?? undefined} />
                 </div>
               </motion.div>
 
@@ -269,11 +269,11 @@ export default function Home() {
                   </div>
                   <ProfileWait ref={wait} username={results.username} onResult={setResults} />
                   <div onChangeCapture={cancelWait}>
-                    <ExportImport onResult={setResults} />
+                    <ExportImport onResult={setResults} initialUsername={results.username} />
                   </div>
                 </div>
               )}
-              {results.data_source === 'export' && (
+              {(results.data_source === 'export' || results.data_source === 'saved_pages') && (
                 <p role="status" className="mb-4 text-center text-sm text-lb-text">{results.data_note}</p>
               )}
               <Results key={results.data_source} data={results} />

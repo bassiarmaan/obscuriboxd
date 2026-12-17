@@ -17,6 +17,10 @@ const faqs = [
     answer: 'Our server or the site operator’s Mac uses the username to read public films and ratings. You never need to share your login. Recent complete results show when they were checked. If only a partial history is available, we show a preview without a score.',
   },
   {
+    question: 'Can I analyze saved film pages?',
+    answer: 'Choose Import a Letterboxd history, then Saved film pages. Select every unfiltered Films page from one public profile. The result describes the files you selected. A local snapshot cannot verify when those pages were saved or whether the profile has changed.',
+  },
+  {
     question: 'Can I share my results?',
     answer: 'Yes! Take a screenshot to share your obscurity score with friends.',
   },

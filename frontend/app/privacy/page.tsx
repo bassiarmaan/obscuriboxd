@@ -41,6 +41,7 @@ export default function PrivacyPage() {
                 </ul>
                 <p className="mt-2">For public profile lookups, our server may send the username to the site operator’s Mac to retrieve public films and ratings. This step uses no login credentials, cookies from your browser or export files.</p>
                 <p className="mt-2">If you choose an export, your browser reads watched.csv and, when available, ratings.csv. The website downloads a film catalogue and calculates your score locally. It does not upload the export or its rows. Your browser may request poster images for the films shown.</p>
+                <p className="mt-2">Saved film pages are processed locally. We use the username, page sequence and film count to check the selected files. The page reader does not upload your files, run their scripts or load their images. Opening the profile link takes you to Letterboxd.</p>
               </Section>
 
               <Section title="Data Storage">

@@ -1,7 +1,7 @@
 import { gunzipSync } from 'fflate'
 import { scoreFilms, type CatalogueEntry, type ExportRows } from './score'
 
-export async function scoreExport(films: ExportRows) {
+export async function scoreExport(films: ExportRows, saved?: { username: string, pages: number }) {
   let catalogue: CatalogueEntry[]
   try {
     const response = await fetch('/catalogue.json.gz', { credentials: 'omit' })
@@ -14,5 +14,5 @@ export async function scoreExport(films: ExportRows) {
   } catch {
     throw new Error('Could not load the film catalogue. Check your connection and try again.')
   }
-  return scoreFilms(films, catalogue)
+  return scoreFilms(films, catalogue, saved)
 }

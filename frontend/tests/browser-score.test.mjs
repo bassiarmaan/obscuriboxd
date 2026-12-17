@@ -51,3 +51,15 @@ test('measured zero is retained, rankings are capped, and all countries count', 
   assert.equal(data.most_mainstream_films[0].watches, 11)
   assert.equal(Object.keys(data.country_breakdown).length, 12)
 })
+
+test('saved snapshots have a separate label, no remote posters and the same measured score', () => {
+  const catalogue = [{ ...entry, poster_path: 'https://example.org/poster.jpg' }]
+  const expected = scoreFilms([row], catalogue)
+  const actual = scoreFilms([row], catalogue, { username: 'guest', pages: 1 })
+  assert.equal(actual.username, 'guest')
+  assert.equal(actual.data_source, 'saved_pages')
+  assert.match(actual.data_note, /Local snapshot/)
+  assert.equal(actual.obscurity_score, expected.obscurity_score)
+  assert.equal(actual.most_obscure_films[0].poster_path, '')
+  assert.equal(actual.films_by_decade['2010s'][0].poster_path, '')
+})

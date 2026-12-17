@@ -76,7 +76,7 @@ function moods(genres: Counter) {
   return counts
 }
 
-export function scoreFilms(films: ExportRows, catalogue: CatalogueEntry[]): AnalysisResult & { median_watches: number | null } {
+export function scoreFilms(films: ExportRows, catalogue: CatalogueEntry[], saved?: { username: string, pages: number }): AnalysisResult & { median_watches: number | null } {
   if (!films.length || films.length > 30_000) throw new Error('Choose an export with 1 to 30,000 films.')
   const bySlug = new Map<string, CatalogueEntry>()
   const byTitle = new Map<string, CatalogueEntry | null>()
@@ -114,7 +114,7 @@ export function scoreFilms(films: ExportRows, catalogue: CatalogueEntry[]): Anal
     if (watches != null && Number.isInteger(watches) && watches >= 0) {
       if (match.catalogue_date && (!oldest || match.catalogue_date < oldest)) oldest = match.catalogue_date
       ranked.push({ watches, title: match.title || row.title, year: year ?? 0,
-        director: match.director ?? '', poster_path: match.poster_path ?? '' })
+        director: match.director ?? '', poster_path: saved ? '' : match.poster_path ?? '' })
     }
   }
 
@@ -137,8 +137,10 @@ export function scoreFilms(films: ExportRows, catalogue: CatalogueEntry[]): Anal
     if (group.length < 5) group.push({ ...film, obscurity_score: round(obscurity(film.watches)) })
   }
   return {
-    username: 'export', data_source: 'export', is_partial_data: false,
-    data_note: 'Letterboxd export · Calculated in your browser.',
+    username: saved?.username ?? 'export', data_source: saved ? 'saved_pages' : 'export', is_partial_data: false,
+    data_note: saved
+      ? `Local snapshot · ${saved.pages} saved ${saved.pages === 1 ? 'page' : 'pages'} · Based on the files and film total you supplied.`
+      : 'Letterboxd export · Calculated in your browser.',
     obscurity_score: middle === null ? null : score(middle), median_watches: middle,
     watch_count_coverage: covered, total_films: total, oldest_catalogue_entry: oldest,
     score_range: missing ? [score(median(total)), score(median(total, missing))] : null,
