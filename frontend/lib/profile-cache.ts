@@ -6,6 +6,37 @@ type Snapshot = { at: number, data: AnalysisResult }
 type Lookup = { status: number, body: AnalysisResult | { detail: string } }
 const freshMs = 15 * 60 * 1000
 const keepSeconds = 24 * 60 * 60
+// At most three waits per request, leaving over 8s beyond the 110s origin budget.
+const cacheWaitMs = 600
+
+async function bounded<T>(operation: () => Promise<T>): Promise<T | undefined> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    // The cache SDK has no AbortSignal. Promise.race keeps a rejection handler
+    // attached even when a slow operation settles after the timer wins.
+    return await Promise.race([
+      operation(),
+      new Promise<undefined>(resolve => { timer = setTimeout(() => resolve(undefined), cacheWaitMs) }),
+    ])
+  } catch {
+    return undefined
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+async function invalidate(store: Store | undefined, key: string) {
+  if (!store) return
+  const removed = await bounded(async () => {
+    await store.delete(key)
+    return true
+  })
+  if (!removed) {
+    // A failed or stalled delete may leave a public copy. Try replacing it
+    // with an immediate cache miss carrying no profile or visibility data.
+    await bounded(() => store.set(key, {}, { ttl: 1, name: '' }))
+  }
+}
 
 function complete(value: unknown, username: string): value is AnalysisResult {
   const d = value as AnalysisResult | undefined
@@ -29,7 +60,7 @@ export async function lookup(
   now = Date.now,
 ): Promise<Lookup> {
   const key = 'profile-v1:' + username
-  const saved = await store?.get(key).catch(() => null) as Snapshot | undefined
+  const saved = store ? await bounded(() => store.get(key)) as Snapshot | undefined : undefined
   const age = saved ? now() - saved.at : Infinity
   const previous = saved && age >= 0 && age < keepSeconds * 1000 && complete(saved.data, username) ? saved : null
   if (previous && !refresh && age < freshMs) return reuse(previous, false)
@@ -39,11 +70,11 @@ export async function lookup(
   }))
   if (result.status === 403 || result.status === 404) {
     // Never return an older result after learning the profile is private or gone.
-    await store?.delete(key).catch(() => {})
+    await invalidate(store, key)
     return result
   }
   if (result.status === 200 && complete(result.body, username)) {
-    await store?.set(key, { at: now(), data: result.body }, { ttl: keepSeconds, name: 'Public film summary' }).catch(() => {})
+    if (store) await bounded(() => store.set(key, { at: now(), data: result.body }, { ttl: keepSeconds, name: 'Public film summary' }))
     return result
   }
   // A refreshed full library can legitimately lack measured counts. Never let
@@ -51,7 +82,7 @@ export async function lookup(
   if (result.status === 200 && 'username' in result.body && result.body.username === username &&
       result.body.data_source === 'full_scrape' && result.body.is_partial_data === false &&
       result.body.watch_count_coverage === 0) {
-    await store?.delete(key).catch(() => {})
+    await invalidate(store, key)
     return { status: 200, body: { ...result.body, obscurity_score: null } }
   }
   // A slow refresh can cross the expiry threshold after the cache read.

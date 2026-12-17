@@ -1,6 +1,7 @@
 """Read-only service checks. Never contact a member profile or send a real export."""
 
 import gzip
+import hashlib
 import json
 import time
 from urllib.error import HTTPError
@@ -10,7 +11,7 @@ API = "https://obscuriboxd.onrender.com"
 WEB = "https://www.obscuriboxd.com"
 
 
-def fetch(url, payload=None, expected_status=200):
+def fetch(url, payload=None, expected_status=200, *, raw=False):
     data = json.dumps(payload).encode() if payload is not None else None
     request = Request(url, data=data, headers={"Content-Type": "application/json"})
     try:
@@ -23,7 +24,9 @@ def fetch(url, payload=None, expected_status=200):
         if response.status != expected_status:
             raise RuntimeError(f"Unexpected status {response.status} from {url}")
         body = response.read()
-        return json.loads(gzip.decompress(body) if body.startswith(b"\x1f\x8b") else body)
+        if body.startswith(b"\x1f\x8b"):
+            body = gzip.decompress(body)
+        return body if raw else json.loads(body)
 
 
 def check():
@@ -38,7 +41,10 @@ def check():
         raise RuntimeError("Missing profile health report")
     else:
         print(f"Passive profile lookup status: {profiles}")
-    films = fetch(WEB + "/catalogue.json.gz")
+    asset = fetch(WEB + "/catalogue.json.gz", raw=True)
+    if hashlib.sha256(asset).hexdigest() != ready.get("catalogue_sha256"):
+        raise RuntimeError("Render and Vercel are serving different film data or the digest is unavailable")
+    films = json.loads(asset)
     measured = [f for f in films if (f["letterboxd_watches"] or 0) > 0]
     if len(measured) < 15_000 or len(measured) != ready["catalogue"]["measured"]:
         raise RuntimeError(f"Vercel has {len(measured)} measured films. Render returned {ready}")

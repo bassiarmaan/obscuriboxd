@@ -22,21 +22,46 @@ from scraper import enrich_with_letterboxd_stats, get_popular_film_slugs
 WEEKLY_LIMIT = 896
 
 
+def _has_failures(db):
+    return db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='_refresh_failures'"
+    ).fetchone() is not None
+
+
 def select_updates(db, min_year, limit=WEEKLY_LIMIT):
-    """Give recent releases a third of the slots and rotate the oldest counts."""
+    """Spread recent releases across three weeks, then prioritize older counts."""
+    # Older databases and public snapshots do not have the private retry table.
+    source = "films"
+    attempted = "updated_at"
+    if _has_failures(db):
+        source += " LEFT JOIN _refresh_failures ON slug = films.letterboxd_slug"
+        attempted = "CASE WHEN attempted_at > coalesce(updated_at,'') THEN attempted_at ELSE updated_at END"
     recent = [row[0] for row in db.execute(
-        """SELECT letterboxd_slug FROM films WHERE year >= ?
-           ORDER BY updated_at, id LIMIT ?""",
+        f"""SELECT letterboxd_slug FROM {source} WHERE year >= ?
+            ORDER BY {attempted}, id LIMIT ?""",
         (min_year, limit),
     )]
-    reserve = min(len(recent), limit // 3)
+    # After January's year boundary, avoid spending a third of the budget
+    # refreshing the same small set of releases nearly every week.
+    reserve = min((len(recent) + 2) // 3, limit // 3)
     stale = [row[0] for row in db.execute(
-        """SELECT letterboxd_slug FROM films WHERE (year < ? OR year IS NULL)
-           AND (updated_at IS NULL OR updated_at < datetime('now', '-30 days'))
-           ORDER BY updated_at, id LIMIT ?""",
+        f"""SELECT letterboxd_slug FROM {source} WHERE (year < ? OR year IS NULL)
+            AND (updated_at IS NULL OR updated_at < datetime('now', '-30 days'))
+            ORDER BY {attempted}, id LIMIT ?""",
         (min_year, limit - reserve),
     )]
     return recent[:limit - len(stale)] + stale
+
+
+def _rotate_failures(db, attempted, failed):
+    """Advance failed existing slugs without changing any verified metadata."""
+    if not failed and not _has_failures(db):
+        return
+    db.execute("""CREATE TABLE IF NOT EXISTS _refresh_failures(
+        slug TEXT PRIMARY KEY, attempted_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )""")
+    db.executemany("DELETE FROM _refresh_failures WHERE slug=?", [(s,) for s in attempted])
+    db.executemany("INSERT INTO _refresh_failures(slug) VALUES (?)", [(s,) for s in failed])
 
 
 def save_verified(db, film, new):
@@ -88,11 +113,12 @@ async def refresh(db, min_year, pages):
         raise RuntimeError("No films eligible for refresh")
 
     saved = added = 0
-    # Balance the requests across the same number of batches. Otherwise a
-    # single missing count in a final batch of one aborts hundreds of updates.
+    failed = []
+    # Spread clusters of stale, renamed or deleted films across balanced
+    # batches. Keep the previous request budget and per-batch quality gate.
     batches = (len(slugs) + 199) // 200
     for i in range(batches):
-        batch = slugs[i * len(slugs) // batches:(i + 1) * len(slugs) // batches]
+        batch = slugs[i::batches]
         films = await enrich_with_letterboxd_stats([{"slug": slug} for slug in batch])
         if [film.get("slug") for film in films] != batch:
             raise RuntimeError("Enrichment returned the wrong films")
@@ -102,10 +128,13 @@ async def refresh(db, min_year, pages):
             if save_verified(db, film, is_new):
                 valid += 1
                 added += int(is_new)
+            elif not is_new:
+                failed.append(film["slug"])
         saved += valid
         print(f"Verified {valid}/{len(batch)} watch counts, skipped {len(batch)-valid}.")
         if valid < len(batch) * 0.8:
             raise RuntimeError("Too few valid watch counts. Refresh may be blocked or broken.")
+    _rotate_failures(db, slugs, failed)
     print(f"Added {added}/{len(new)} films, refreshed {saved-added} existing films.")
 
 
@@ -124,6 +153,7 @@ async def run(path, recent_years, pages, publish=True):
     with TemporaryDirectory(dir=path.parent) as directory:
         staged = Path(directory) / path.name
         output = Path(directory) / archive.name
+        publication = staged
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as src:
             version = src.execute("PRAGMA data_version").fetchone()
             with closing(sqlite3.connect(staged)) as db:
@@ -137,9 +167,20 @@ async def run(path, recent_years, pages, publish=True):
                             raise RuntimeError("Local catalogue lacks production watch counts")
                 with db:
                     await refresh(db, datetime.date.today().year - recent_years, pages)
-                print(f"Validated {len(validate(db))} films with counts.")
+                verified = validate(db)
+                print(f"Validated {len(verified)} films with counts.")
+                if publish and _has_failures(db):
+                    # Keep scheduling state local. Compact a copy to remove
+                    # dropped pages as well as the table from the public DB.
+                    publication = Path(directory) / "public.sqlite"
+                    with closing(sqlite3.connect(publication)) as public:
+                        db.backup(public)
+                        public.execute("DROP TABLE _refresh_failures")
+                        public.execute("VACUUM")
+                        if validate(public) != verified:
+                            raise RuntimeError("Published catalogue differs from verified counts")
             if publish:
-                with staged.open("rb") as source, gzip.GzipFile(str(output), "wb", mtime=0) as dest:
+                with publication.open("rb") as source, gzip.GzipFile(str(output), "wb", mtime=0) as dest:
                     shutil.copyfileobj(source, dest)
             if version != src.execute("PRAGMA data_version").fetchone():
                 raise RuntimeError("Local catalogue changed during refresh")

@@ -248,9 +248,13 @@ def save_film(film: Dict) -> None:
     if not slug:
         return  # Can't save without a slug
     
+    # This timestamp is exported as the date of the verified watch count.
+    # Edits to posters, titles or genres must not move it forward.
+    count = film.get("letterboxd_watches")
+    measured = type(count) is int and count >= 0
     with get_db_connection() as conn:
         cursor = conn.cursor()
-        
+
         # Prepare data
         genres_json = json.dumps(film.get('genres', []))
         countries_json = json.dumps(film.get('production_countries', []))
@@ -276,9 +280,11 @@ def save_film(film: Dict) -> None:
             if 'tmdb_id' in film:
                 update_fields.append('tmdb_id = ?')
                 update_values.append(film.get('tmdb_id'))
-            if 'letterboxd_watches' in film and film.get('letterboxd_watches') is not None:
+            if measured:
                 update_fields.append('letterboxd_watches = ?')
-                update_values.append(film.get('letterboxd_watches'))
+                update_values.append(count)
+                if any(row[1] == 'updated_at' for row in cursor.execute("PRAGMA table_info(films)")):
+                    update_fields.append('updated_at = CURRENT_TIMESTAMP')
             if 'letterboxd_likes' in film and film.get('letterboxd_likes') is not None:
                 update_fields.append('letterboxd_likes = ?')
                 update_values.append(film.get('letterboxd_likes'))
@@ -322,12 +328,6 @@ def save_film(film: Dict) -> None:
                 update_fields.append('production_countries = ?')
                 update_values.append(countries_json)
             
-            # Always update the updated_at timestamp (if column exists)
-            # Check if column exists before adding it
-            cursor.execute("PRAGMA table_info(films)")
-            columns = [row[1] for row in cursor.fetchall()]
-            if 'updated_at' in columns:
-                update_fields.append('updated_at = CURRENT_TIMESTAMP')
             update_values.append(slug)
             
             if update_fields:
@@ -354,7 +354,7 @@ def save_film(film: Dict) -> None:
                 ('title', film.get('title')),
                 ('year', film.get('year')),
                 ('tmdb_id', film.get('tmdb_id')),
-                ('letterboxd_watches', film.get('letterboxd_watches')),
+                ('letterboxd_watches', count if measured else None),
                 ('letterboxd_likes', film.get('letterboxd_likes')),
                 ('letterboxd_lists', film.get('letterboxd_lists')),
                 ('letterboxd_rating', film.get('letterboxd_rating')),

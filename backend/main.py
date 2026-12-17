@@ -16,7 +16,9 @@ from profile_queue import router as profile_router, request_films, worker_waitin
 import re
 from genres import clean_genres
 from calculator import calculate_obscurity_stats
-from database import init_database, get_stats, get_db_connection
+from pathlib import Path
+from catalogue_export import catalogue_digest
+from database import get_db_path, init_database, get_stats, get_db_connection
 from download_db import ensure_catalogue, MIN_FILMS_WITH_WATCHES
 import os
 
@@ -24,6 +26,13 @@ import os
 async def lifespan(app: FastAPI):
     await run_in_threadpool(ensure_catalogue)
     await run_in_threadpool(init_database)
+    # Render reads one immutable scoring snapshot per deployment. Hash it once,
+    # not on each readiness check. A reporting failure must not disable scoring.
+    try:
+        app.state.catalogue_digest = await run_in_threadpool(catalogue_digest, Path(get_db_path()))
+    except (sqlite3.Error, ValueError, OSError, TypeError, KeyError):
+        app.state.catalogue_digest = None
+        logging.getLogger(__name__).warning("Unable to verify the browser catalogue digest")
     yield
 
 
@@ -112,6 +121,8 @@ def readiness(response: Response):
         with get_db_connection() as db:
             row = db.execute("""
                 SELECT count(*) AS measured, max(updated_at) AS newest,
+                       count(CASE WHEN julianday(updated_at) BETWEEN julianday('now') - 14
+                                   AND julianday('now') THEN 1 END) AS measured_in_14_days,
                        count(CASE WHEN julianday(updated_at) < julianday('now') - 90
                                    OR julianday(updated_at) IS NULL THEN 1 END) AS older_than_90_days,
                        round(julianday('now') - julianday(max(updated_at)), 1) AS age_days
@@ -121,9 +132,13 @@ def readiness(response: Response):
         raise HTTPException(503, "Catalogue unavailable")
     if row["measured"] < MIN_FILMS_WITH_WATCHES:
         raise HTTPException(503, "Insufficient catalogue data")
+    # A few hand-updated films cannot prove that the weekly run is healthy.
+    # A healthy run verifies at least 80% of its usual 896-film rotation.
+    recent_floor = min(500, row["measured"])
     return {"status": "ready", "catalogue": dict(row),
+            "catalogue_sha256": getattr(app.state, "catalogue_digest", None),
             "profile_lookups": profile_health.status(),
-            "refresh_overdue": row["age_days"] is None or row["age_days"] > 14}
+            "refresh_overdue": row["measured_in_14_days"] < recent_floor}
 
 
 @app.get("/films")

@@ -43,16 +43,43 @@ class RefreshPublishTests(unittest.TestCase):
         # Keep the generated data identical on retries, so a second push is never needed.
         self.executable(tools / "python", """
 if [ "$1" = refresh_db.py ]; then
+    echo refresh >> "$HOME/refreshes"
     printf updated > "$DB_PATH"
     cp "$DB_PATH" "$DB_PATH.gz"
 else
     [ "$1" = catalogue_export.py ]
     cp "$3" "$5"
 fi""")
+        self.executable(tools / "sleep", """
+echo "$1" >> "$HOME/sleeps"
+case "${DURING_BACKOFF:-}" in
+    asset) echo changed > ../frontend/public/catalogue.json.gz ;;
+    branch) "$REAL_GIT" checkout -qb elsewhere ;;
+    origin) "$REAL_GIT" remote set-url --push origin "$HOME/other.git" ;;
+esac""")
         self.executable(tools / "git", """
+if [ "$1" = ls-remote ]; then
+    echo query >> "$HOME/queries"
+    if [ "$(wc -l < "$HOME/queries")" -le "${DNS_ERRORS:-0}" ]; then
+        echo 'fatal: Could not resolve host: example.invalid' >&2
+        exit 128
+    fi
+fi
 if [ "$1" = push ]; then
     echo push >> "$HOME/pushes"
+    if [ "${AUTH_ERROR:-0}" = 1 ]; then
+        echo 'fatal: Authentication failed' >&2
+        exit 128
+    fi
+    if [ "$(wc -l < "$HOME/pushes")" -le "${PUSH_ERRORS:-0}" ]; then
+        echo 'fatal: Connection timed out' >&2
+        exit 128
+    fi
     "$REAL_GIT" "$@"
+    if [ "${LOST_ACK:-0}" = 1 ]; then
+        echo 'fatal: Connection reset by peer' >&2
+        exit 128
+    fi
     if [ "${LOSE_RESPONSE:-0}" = 1 ]; then exit 1; fi
 else
     exec "$REAL_GIT" "$@"
@@ -79,6 +106,7 @@ fi""")
         hook = self.remote / "hooks/pre-receive"
         self.executable(hook, "exit 1")
         self.launch(False)
+        self.assertFalse((self.repo.parent / "sleeps").exists())
         hook.unlink()
         self.assertTrue(self.marker.exists())
         self.assertEqual(self.head(True), self.initial)
@@ -145,3 +173,57 @@ fi""")
         self.git("commit", "--allow-empty", "-qm", "user work")
         self.launch(False)
         self.assertEqual(self.head(True), self.initial)
+
+    def calls(self, name):
+        path = self.repo.parent / name
+        return path.read_text().splitlines() if path.exists() else []
+
+    def test_dns_retry_stops_before_refresh_after_three_attempts(self):
+        self.launch(False, DNS_ERRORS="3")
+        self.assertEqual(self.calls("sleeps"), ["2", "4"])
+        self.assertEqual(len(self.calls("queries")), 3)
+        self.assertEqual(self.calls("refreshes"), [])
+
+    def test_transient_dns_and_push_failure_recover_without_new_refresh(self):
+        self.launch(True, DNS_ERRORS="1", PUSH_ERRORS="2")
+        self.assertEqual(self.calls("sleeps"), ["2", "2", "4"])
+        self.assertEqual(len(self.calls("queries")), 5)
+        self.assertEqual(len(self.calls("pushes")), 3)
+        self.assertEqual(self.calls("refreshes"), ["refresh"])
+        self.assertFalse(self.marker.exists())
+        self.assertEqual(self.head(True), self.head())
+
+    def test_connection_lost_after_remote_received_commit(self):
+        self.launch(True, LOST_ACK="1")
+        self.assertEqual(self.calls("sleeps"), ["2"])
+        self.assertEqual(self.calls("pushes"), ["push"])
+        self.assertEqual(self.head(True), self.head())
+        self.assertFalse(self.marker.exists())
+
+    def test_exhausted_push_retries_preserve_pending_revision(self):
+        self.launch(False, PUSH_ERRORS="3")
+        self.assertEqual(self.calls("sleeps"), ["2", "4"])
+        self.assertEqual(len(self.calls("pushes")), 3)
+        self.assertTrue(self.marker.exists())
+        self.assertEqual(self.head(True), self.initial)
+
+    def test_auth_failure_is_not_retried(self):
+        self.launch(False, AUTH_ERROR="1")
+        self.assertEqual(self.calls("sleeps"), [])
+        self.assertEqual(self.calls("pushes"), ["push"])
+        self.assertTrue(self.marker.exists())
+
+    def interrupted_retry(self, change):
+        self.launch(False, PUSH_ERRORS="1", DURING_BACKOFF=change)
+        self.assertEqual(self.calls("pushes"), ["push"])
+        self.assertEqual(self.head(True), self.initial)
+        self.assertTrue(self.marker.exists())
+
+    def test_artifact_changed_during_retry(self):
+        self.interrupted_retry("asset")
+
+    def test_checkout_changed_during_retry(self):
+        self.interrupted_retry("branch")
+
+    def test_origin_changed_during_retry(self):
+        self.interrupted_retry("origin")

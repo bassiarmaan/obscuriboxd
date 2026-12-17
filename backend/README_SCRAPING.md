@@ -32,7 +32,7 @@ launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.obscuriboxd.p
 
 ## Weekly catalogue refresh
 
-The separate weekly LaunchAgent runs `refresh_and_push.sh` on Sundays at 03:00 local time. It checks the popular-film pages, updates recent releases and rotates older titles with stale counts through the existing request budget. Each run selects up to 896 existing films, reserving about a third for recent releases and giving the rest to the oldest stale entries. Newly discovered films are checked separately. Keep the Mac available and inspect `backend/logs/refresh_*.log` after failures.
+The separate weekly LaunchAgent runs `refresh_and_push.sh` on Sundays at 03:00 local time. It checks the popular-film pages, updates recent releases and rotates older titles with stale counts through the existing request budget. Each run selects up to 896 existing films. When older counts are due, it reserves up to a third of the slots for recent releases, targeting a three-week rotation for that group. Smaller groups leave more space for old counts. The scheduler distributes adjacent titles across batches and rejects any batch with less than 80% verified counts. A failed measurement keeps its old value and date. Failed attempts in accepted batches go to the back of the rotation via a local SQLite table that stays out of both published files. Newly discovered films are checked separately. Keep the Mac available and inspect `backend/logs/refresh_*.log` after failures.
 
 The script stages the SQLite snapshot and the browser catalogue together. It checks coverage, rejects incomplete lists or failed batches, and verifies that the inputs were unchanged during the run. Automatic publication requires a synchronized main branch, no staged changes and no unpublished catalogue edits. A successful update publishes only these generated artifacts in the same revision.
 
@@ -47,6 +47,8 @@ From `backend`, rebuild just the browser asset from the compressed database with
 OBSCURIBOXD_AUTO_PUSH=0 ./refresh_and_push.sh
 ```
 
-If the push fails after the job commits, it records the generated revision, its parent and an origin fingerprint in a Git-private `obscuriboxd-weekly.pending` file. The next scheduled run can retry that exact catalogue update, or recognize it was accepted despite a lost response. Unrelated edits in the index, a different branch or remote, edited catalogue files and unrelated commits block recovery.
+The script retries recognized transient Git connection failures twice, after two and four seconds. It verifies the upstream revision, checkout and generated files before another push. This retry does not repeat the film requests. Authentication failures, rejected pushes and unknown errors stop immediately.
+
+Before the job pushes, it records the generated revision, its parent and an origin fingerprint in a Git-private `obscuriboxd-weekly.pending` file. The next scheduled run can retry that exact catalogue update, or recognize it was accepted despite a lost response. Unrelated edits in the index, a different branch or remote, edited catalogue files and unrelated commits block recovery.
 
 Review the generated files before publishing them together. Resolve any unpublished edits or pending commits before the next automated run.

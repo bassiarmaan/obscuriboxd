@@ -109,3 +109,43 @@ test('a waiting request neither extends nor replaces a cached result', async () 
   }, f.now)
   assert.equal(expired.status, 503)
 })
+
+const never = () => new Promise(() => {})
+
+test('stalled cache reads and writes leave time for a live lookup', { timeout: 3000 }, async () => {
+  const calls = []
+  const cache = {
+    get() { calls.push('get'); return never() },
+    set() { calls.push('set'); return never() },
+  }
+  const response = await lookup('viewer', false, cache, async () => {
+    calls.push('origin')
+    return full
+  })
+  assert.deepEqual(response, full)
+  assert.deepEqual(calls, ['get', 'origin', 'set'])
+})
+
+test('stalled invalidation cannot replace a private or missing response', { timeout: 3000 }, async () => {
+  await Promise.all([403, 404].map(async status => {
+    const f = fixture()
+    await f.load(full)
+    f.cache.delete = never
+    f.cache.set = never
+    assert.deepEqual(await f.load(error(status), true), error(status))
+    f.tick(24 * 3600 * 1000)
+    assert.deepEqual(await f.load(error(503)), error(503))
+  }))
+})
+
+test('a late delete failure is handled and the fallback overwrite removes the old summary', { timeout: 2500 }, async () => {
+  const f = fixture()
+  await f.load(full)
+  let rejectDelete
+  f.cache.delete = () => new Promise((_, reject) => { rejectDelete = reject })
+  f.cache.set = async (key, value) => f.saved.set(key, value)
+  assert.deepEqual(await f.load(error(403), true), error(403))
+  rejectDelete(Error('late rejection'))
+  assert.deepEqual([...f.saved.values()], [{}])
+  assert.deepEqual(await f.load(error(503)), error(503))
+})

@@ -102,6 +102,22 @@ class WeeklyRefresh(unittest.IsolatedAsyncioTestCase):
             seen.update(selected)
         self.assertEqual(len(seen), 18)
 
+    def test_reduced_recent_cohort_releases_slots_to_old_counts(self):
+        self.db.execute("DELETE FROM films")
+        self.db.executemany("""
+            INSERT INTO films(letterboxd_slug, title, year, updated_at)
+            VALUES (?, 'Film', ?, '2001-01-01')
+        """, [(str(i), 2026 if i < 3 else 1980) for i in range(27)])
+        seen = set()
+        for _ in range(3):
+            selected = refresh.select_updates(self.db, 2026, limit=9)
+            self.assertEqual(len(selected), 9)
+            self.assertEqual(len(set(selected) & {"0", "1", "2"}), 1)
+            seen.update(selected)
+            self.db.executemany("UPDATE films SET updated_at=CURRENT_TIMESTAMP WHERE letterboxd_slug=?",
+                                [(slug,) for slug in selected])
+        self.assertEqual(len(seen), 27)
+
     async def test_tail_failure_does_not_block_healthy_refresh(self):
         self.db.executemany("""
             INSERT INTO films(letterboxd_slug, title, year) VALUES (?, 'Film', 2025)
@@ -135,3 +151,58 @@ class WeeklyRefresh(unittest.IsolatedAsyncioTestCase):
         self.enrich_with_letterboxd_stats.side_effect = enrich
         await refresh.refresh(self.db, 2025, 30)
         self.assertEqual(self.db.execute("SELECT COUNT(*) FROM films").fetchone()[0], 2159)
+
+    async def test_clustered_failures_rotate_without_freshening_counts(self):
+        self.db.execute("DELETE FROM films")
+        self.db.executemany("""
+            INSERT INTO films(letterboxd_slug, title, year, updated_at, letterboxd_watches)
+            VALUES (?, 'Film', 1980, '2001-01-01', 1200)
+        """, [(str(i),) for i in range(2 * refresh.WEEKLY_LIMIT)])
+        self.db.commit()
+        broken = {str(i) for i in range(36)}
+        calls = []
+
+        async def enrich(batch):
+            calls.append([f["slug"] for f in batch])
+            return [f if f["slug"] in broken else {**f, "letterboxd_watches": 2000} for f in batch]
+
+        self.enrich_with_letterboxd_stats.side_effect = enrich
+        # Replace the tiny setup fixture with a baseline matching this test.
+        self.archive.write_bytes(gzip.compress(self.path.read_bytes()))
+        for week in range(2):
+            await refresh.run(self.path, 1, 0)
+            self.assertEqual(len(calls), 5)
+            selected = [s for batch in calls for s in batch]
+            self.assertCountEqual(selected, [str(i + week * refresh.WEEKLY_LIMIT)
+                                             for i in range(refresh.WEEKLY_LIMIT)])
+            self.assertLessEqual(max(len(broken.intersection(batch)) for batch in calls), 8)
+            calls.clear()
+
+        db = sqlite3.connect(self.path)
+        self.addCleanup(db.close)
+        self.assertEqual(set(db.execute("SELECT slug FROM _refresh_failures")), {(s,) for s in broken})
+        self.assertEqual(db.execute("""
+            SELECT COUNT(*) FROM films WHERE updated_at='2001-01-01' AND letterboxd_watches=1200
+        """).fetchone()[0], 36)
+        self.assertNotIn(b"_refresh_failures", gzip.decompress(self.archive.read_bytes()))
+
+    async def test_blocked_later_batch_cannot_publish_dates_or_retry_state(self):
+        self.db.executemany("""
+            INSERT INTO films(letterboxd_slug, title, year, updated_at, letterboxd_watches)
+            VALUES (?, 'Film', 1980, '2001-01-01', 1200)
+        """, [(str(i),) for i in range(201)])
+        self.db.commit()
+        original = self.path.read_bytes()
+        self.archive.write_bytes(gzip.compress(original))
+
+        async def blocked(batch):
+            if self.enrich_with_letterboxd_stats.await_count == 1:
+                return [{**f, "letterboxd_watches": 9000} for f in batch]
+            return [{**f, "letterboxd_watches": 0} for f in batch]
+
+        self.enrich_with_letterboxd_stats.side_effect = blocked
+        with self.assertRaisesRegex(RuntimeError, "blocked"):
+            await refresh.run(self.path, 1, 0)
+        self.assertEqual(self.enrich_with_letterboxd_stats.await_count, 2)
+        self.assertEqual(self.path.read_bytes(), original)
+        self.assertEqual(gzip.decompress(self.archive.read_bytes()), original)

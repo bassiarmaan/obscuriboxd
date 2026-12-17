@@ -3,6 +3,7 @@
 import argparse
 from contextlib import closing
 import gzip
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -50,6 +51,15 @@ def _films(path: Path):
             yield film
 
 
+def _encode(films):
+    return json.dumps(films, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+def catalogue_digest(path: Path) -> str:
+    """Hash exactly the JSON the browser should receive for this SQLite snapshot."""
+    return hashlib.sha256(_encode(list(_films(path.resolve())))).hexdigest()
+
+
 def export_catalogue(bundle: Path = BUNDLE, output: Path = OUTPUT) -> int:
     """Validate the complete archive first, then atomically publish compact JSON."""
     bundle, output = Path(bundle).resolve(), Path(output).resolve()
@@ -66,7 +76,7 @@ def export_catalogue(bundle: Path = BUNDLE, output: Path = OUTPUT) -> int:
         asset = Path(temp) / "catalogue.gz"
         with asset.open("wb") as raw:
             with gzip.GzipFile(filename="", fileobj=raw, mode="wb", mtime=0, compresslevel=9) as out:
-                out.write(json.dumps(films, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+                out.write(_encode(films))
         with gzip.open(asset, "rt", encoding="utf-8") as check:
             if json.load(check) != films:
                 raise ValueError("Catalogue did not round-trip")
