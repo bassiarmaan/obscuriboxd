@@ -79,3 +79,13 @@ test('a saved page address disambiguates generic social tags and preserves numer
   await assert.rejects(read([first, html(chrome(root + 'page/2/') + og('https://letterboxd.com/other/'),
     grid(1, 73), last)]))
 })
+
+test('member film links must belong to the chosen profile and agree with the poster', async () => {
+  const saved = target => html(chrome(root), `<li><div data-target-link="${target}" data-item-slug="one"></div></li>`)
+  for (const link of ['/member/film/one/', 'https://letterboxd.com/Member/film/one/']) {
+    assert.equal((await read([saved(link)], 1))[0].slug, 'one')
+  }
+  for (const link of ['/other/film/one/', '/member/film/two/', 'https://example.org/member/film/one/']) {
+    await assert.rejects(read([saved(link)], 1))
+  }
+})

@@ -45,7 +45,7 @@ function identify(html: string, nodes: Element[], username: string) {
   return Array.from(numbers)[0]
 }
 
-function poster(item: Element): ExportRows[number] {
+function poster(item: Element, username: string): ExportRows[number] {
   const nodes = [item, ...elements(item)]
   const slugs = new Set<string>()
   let title = '', alt = ''
@@ -53,9 +53,11 @@ function poster(item: Element): ExportRows[number] {
   for (const node of nodes) {
     const target = attr(node, 'data-target-link')
     const link = target || (node.tagName === 'a' ? attr(node, 'href') : '')
-    const slug = /^(?:https:\/\/(?:www\.)?letterboxd\.com)?\/film\/([a-z0-9_-]+|film:\d+)\/?$/i.exec(link)?.[1]
-    if (target && !slug) throw new Error('Could not verify a film link in the saved grid.')
-    if (slug) slugs.add(slug)
+    const filmLink = /^(?:https:\/\/(?:www\.)?letterboxd\.com)?\/(?:([a-z0-9_]{1,40})\/)?film\/([a-z0-9_-]+|film:\d+)\/?$/i.exec(link)
+    if ((target && !filmLink) || (filmLink?.[1] && filmLink[1].toLowerCase() !== username.toLowerCase())) {
+      throw new Error('Could not verify a film link for this profile in the saved grid.')
+    }
+    if (filmLink) slugs.add(filmLink[2])
     for (const name of ['data-film-slug', 'data-item-slug']) {
       if (attr(node, name)) slugs.add(attr(node, name))
     }
@@ -105,7 +107,7 @@ function readPage(html: string, username: string, total: number) {
   } else if (next.length || (!disabled && (page > 1 || items.length === PAGE_SIZE || nodes.some(n => has(n, 'pagination'))))) {
     throw new Error('Cannot verify the final page. Check the watched count and save the complete film list.')
   }
-  return { page, rows: items.map(poster) }
+  return { page, rows: items.map(item => poster(item, username)) }
 }
 
 export async function readSavedFilms(files: File[], username: string, expectedTotal: number): Promise<ExportRows> {
