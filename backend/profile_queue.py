@@ -6,6 +6,9 @@ from pathlib import Path
 import re
 import secrets
 from dataclasses import dataclass
+from typing import Literal
+
+from scraper import PrivateProfile, ProfileNotFound
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -49,6 +52,10 @@ class WorkerFilm(BaseModel):
 class JobID(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     id: str = Field(pattern=r"^[a-f0-9]{32}$")
+
+
+class WorkerProfileStatus(JobID):
+    status: Literal["private", "not_found"]
 
 
 class WorkerResult(JobID):
@@ -122,6 +129,11 @@ async def request_films(username: str) -> list[dict] | None:
     try:
         # One cancelled caller must not cancel a shared job.
         films = await asyncio.wait_for(asyncio.shield(job.result), job.deadline - loop.time())
+        # Each waiter raises its own exception, without a remote traceback or message.
+        if films == "private":
+            raise PrivateProfile()
+        if films == "not_found":
+            raise ProfileNotFound()
         return [film.copy() for film in films] if films else None
     except asyncio.TimeoutError:
         return None
@@ -173,7 +185,7 @@ async def claim(response: Response, x_worker_ack: str = Header(default=""),
         if job.deadline > loop.time():
             job.claimed = True
             response.headers["Cache-Control"] = "no-store"
-            payload = {"id": job.id, "username": username}
+            payload = {"id": job.id, "username": username, "accepts_profile_status": True}
             # During rollout, older workers can still submit results directly.
             if x_worker_ack == "1":
                 job.ack_timer = loop.call_later(ACK_SECONDS, _worker_lost, job.id)
@@ -209,7 +221,7 @@ async def renew(payload: JobID):
 
 
 @router.post("/result")
-async def result(payload: WorkerResult):
+async def result(payload: WorkerResult | WorkerProfileStatus):
     global _last_contact
     now = asyncio.get_running_loop().time()
     for username, job in _jobs.items():
@@ -218,7 +230,7 @@ async def result(payload: WorkerResult):
                 job.lease_timer.cancel()
             _last_contact = now
             del _jobs[username]
-            job.result.set_result([
+            job.result.set_result(payload.status if isinstance(payload, WorkerProfileStatus) else [
                 film.model_dump(exclude_unset=True) | {"title": film.title or film.slug.replace("-", " ")}
                 for film in payload.films
             ])

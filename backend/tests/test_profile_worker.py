@@ -42,6 +42,26 @@ class WorkerTest(unittest.TestCase):
         self.assertEqual(out.getvalue(), "")
         self.fetch.assert_awaited_once_with("film_fan", interactive=True)
 
+    def test_confirmed_private_with_lease(self):
+        self.claim.json.return_value.update(ack_required=True, lease_required=True, accepts_profile_status=True)
+        self.session.post.side_effect = [self.claim, Mock(status_code=204), Mock(status_code=200)]
+        self.fetch.side_effect = worker.PrivateProfile("film_fan should be omitted")
+        self.assertEqual(self.result(), {"id": "abc-123", "status": "private"})
+
+    def test_confirmed_missing(self):
+        self.claim.json.return_value["accepts_profile_status"] = True
+        self.fetch.side_effect = worker.ProfileNotFound("sensitive message")
+        self.assertEqual(self.result(), {"id": "abc-123", "status": "not_found"})
+
+    def test_old_server_receives_generic_release(self):
+        self.fetch.side_effect = worker.PrivateProfile("sensitive message")
+        self.assertEqual(self.result(), {"id": "abc-123", "films": []})
+
+    def test_network_error_is_not_a_status(self):
+        self.claim.json.return_value["accepts_profile_status"] = True
+        self.fetch.side_effect = ConnectionError("private user not found")
+        self.assertEqual(self.result(), {"id": "abc-123", "films": []})
+
     def test_bad_username(self):
         self.claim.json.return_value["username"] = "https://example.com"
         self.assertEqual(self.result()["films"], [])

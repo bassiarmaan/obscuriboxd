@@ -15,7 +15,8 @@ from recent_counts import RecentCounts
 
 with redirect_stdout(None), redirect_stderr(None):
     from database import get_db_path
-    from scraper import get_user_film_list, LetterboxdClient, parse_stats_html
+    from scraper import (get_user_film_list, LetterboxdClient, parse_stats_html,
+                         PrivateProfile, ProfileNotFound)
 
 
 BASE = "https://obscuriboxd.onrender.com/worker"
@@ -129,6 +130,10 @@ async def profile(username):
                     failure("counts-incomplete")
             return result
         failure("profile-partial")
+    except PrivateProfile:
+        return "private"
+    except ProfileNotFound:
+        return "not_found"
     except asyncio.TimeoutError:
         failure("profile-timeout")
     except Exception:
@@ -185,9 +190,16 @@ def process_one(session):
             films = asyncio.run(leased_profile(session, job))
         else:
             films = asyncio.run(profile(job.get("username")))
-        if films:
+        # Older servers understand only film lists and generic empty releases.
+        if isinstance(films, str):
+            payload = None
+            if job.get("accepts_profile_status") and films in ("private", "not_found"):
+                payload = {"status": films}
+        else:
+            payload = {"films": films} if films else None
+        if payload:
             response = session.post(
-                f"{BASE}/result", json={"id": job_id, "films": films},
+                f"{BASE}/result", json={"id": job_id, **payload},
                 timeout=8, allow_redirects=False,
             )
             if response.status_code in (200, 204):

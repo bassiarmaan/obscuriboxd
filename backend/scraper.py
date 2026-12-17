@@ -57,6 +57,22 @@ import xml.etree.ElementTree as ET
 DATA_SOURCE_MARKER = "_obscuriboxd_data_source"
 
 
+class ProfileNotFound(Exception):
+    """The first profile page is missing or explicitly reports no watched films."""
+
+
+class PrivateProfile(Exception):
+    """The profile page explicitly reports that it is private."""
+
+
+class ProfileUnavailable(Exception):
+    """A temporary upstream failure or an unrecognized profile response."""
+
+
+class _PageNotFound(Exception):
+    """HTTP 404 from a page request, which could be a later pagination page."""
+
+
 async def get_user_films_from_rss(username: str) -> list[dict]:
     """
     Get user's films from their RSS feed.
@@ -77,7 +93,7 @@ async def get_user_films_from_rss(username: str) -> list[dict]:
             async with session.get(rss_url, headers=headers, allow_redirects=False) as response:
                 print(f"   RSS response status: {response.status}")
                 if response.status == 404:
-                    raise Exception(f"User '{username}' not found")
+                    raise ProfileUnavailable("RSS feed not found")
                 if response.status != 200:
                     raise Exception(f"Failed to fetch RSS feed: HTTP {response.status}")
                 
@@ -195,7 +211,7 @@ def _is_cloudflare_block_error(error_msg: str) -> bool:
 
 
 async def _try_rss_fallback(username: str) -> list[dict] | None:
-    """Attempt RSS fallback; return films or None. Re-raises clear not-found errors."""
+    """A missing or broken RSS feed alone cannot confirm a missing profile."""
     print("🔄 Trying RSS feed as fallback...")
     try:
         rss_films = await get_user_films_from_rss(username)
@@ -205,8 +221,6 @@ async def _try_rss_fallback(username: str) -> list[dict] | None:
     except Exception as rss_error:
         rss_msg = str(rss_error)
         print(f"⚠️  RSS fallback failed: {rss_msg}")
-        if "not found" in rss_msg.lower():
-            raise Exception(f"User '{username}' not found on Letterboxd.")
     return None
 
 
@@ -259,8 +273,13 @@ async def get_user_film_list(username: str, *, interactive: bool = False) -> tup
                     error_msg = str(e)
                     html = None
 
-                    if ("404" in error_msg or "Not Found" in error_msg) and page == 1 and not films:
-                        raise Exception(f"User '{username}' not found on Letterboxd.")
+                    # Older clients used an exact status-only exception. Never
+                    # interpret a username, response body or URL as an HTTP status.
+                    missing = isinstance(e, _PageNotFound) or (
+                        type(e) is Exception and error_msg == "404 Not Found"
+                    )
+                    if missing and page == 1 and not films:
+                        raise ProfileNotFound(f"User '{username}' not found on Letterboxd.") from e
 
                     if interactive:
                         break
@@ -294,8 +313,8 @@ async def get_user_film_list(username: str, *, interactive: bool = False) -> tup
                             used_rss_fallback = True
                             break
                         if last_error and not _is_cloudflare_block_error(error_msg):
-                            raise last_error
-                        raise Exception(
+                            raise ProfileUnavailable("Unable to fetch profile") from last_error
+                        raise ProfileUnavailable(
                             "Cloudflare protection detected. Letterboxd is blocking automated requests. "
                             "This may be temporary. Please try again later or check if your IP is blocked."
                         )
@@ -306,34 +325,35 @@ async def get_user_film_list(username: str, *, interactive: bool = False) -> tup
                         )
                         incomplete = True
                         break
-                if last_error:
-                    raise last_error
-                raise Exception(f"Failed to fetch page {page} for user '{username}'")
+                raise ProfileUnavailable(f"Failed to fetch page {page}") from last_error
 
-            # Check if profile is private - look for specific Letterboxd private profile messages
-            # Don't match false positives like "private-note-modal.css" in stylesheets
-            private_indicators = [
-                "this person's profile is private",
-                "this profile is private",
-                "has a private profile",
-            ]
-            html_lower = html.lower()
-            is_private = any(indicator in html_lower for indicator in private_indicators)
-            if is_private:
-                if page == 1:
-                    raise Exception(f"User '{username}' profile is private. Make sure the profile is public.")
-                incomplete = True
-                break
+            soup = BeautifulSoup(html, "lxml")
+            items = _film_items(soup)
+            if not items:
+                # Ignore scripts/markup and avoid mistaking film titles or CSS
+                # for a profile-status message.
+                text = " ".join(soup.stripped_strings).casefold().replace("’", "'")
+                if any(message in text for message in (
+                    "this person's profile is private", "this profile is private",
+                    "has a private profile",
+                )):
+                    if page == 1:
+                        raise PrivateProfile(f"User '{username}' profile is private. Make sure the profile is public.")
+                    incomplete = True
+                    break
+                if page == 1 and any(message in text for message in (
+                    "hasn't watched any films yet", "has not watched any films yet",
+                    "no films watched yet",
+                )):
+                    raise ProfileNotFound(f"No films found for user '{username}'. Make sure the profile is public.")
 
             if not html or len(html) < 100:
                 if page == 1:
-                    raise Exception(f"Received empty or invalid response from Letterboxd for user '{username}'")
+                    raise ProfileUnavailable(f"Received empty or invalid response from Letterboxd for user '{username}'")
                 incomplete = True
                 break
 
             print(f"📊 Parsing films from page {page} (HTML length: {len(html)})...")
-            soup = BeautifulSoup(html, "lxml")
-            items = _film_items(soup)
             page_films = parse_films_page(html, soup=soup, items=items)
             # A disabled next button proves we reached the last page, not that
             # we extracted every poster. Count before deduplication.
@@ -384,7 +404,7 @@ async def get_user_film_list(username: str, *, interactive: bool = False) -> tup
             await asyncio.sleep(PAGE_DELAY_SECONDS + random.random() * PAGE_DELAY_JITTER)
 
     if not films:
-        raise Exception(f"No films found for user '{username}'. Make sure the profile is public.")
+        raise ProfileUnavailable(f"No films found for user '{username}'. Make sure the profile is public.")
 
     if used_rss_fallback:
         data_source = "rss_fallback"
@@ -850,7 +870,7 @@ class LetterboxdClient:
 
         status = resp.status_code
         if status == 404:
-            raise Exception("404 Not Found: User or page does not exist")
+            raise _PageNotFound("404 Not Found: User or page does not exist")
         if status == 403:
             raise Exception("CLOUDFLARE_BLOCKED: 403 Forbidden")
         if status != 200:
@@ -884,7 +904,7 @@ class LetterboxdClient:
                     return html
                 except Exception as e:
                     error_msg = str(e)
-                    if "404" in error_msg or "Not Found" in error_msg:
+                    if isinstance(e, _PageNotFound):
                         raise
                     last_error = error_msg
                     print(
@@ -905,7 +925,7 @@ class LetterboxdClient:
         async with aiohttp.ClientSession(timeout=timeout) as session:
             async with session.get(url, headers=request_headers, allow_redirects=False) as response:
                 if response.status == 404:
-                    raise Exception("404 Not Found: User or page does not exist")
+                    raise _PageNotFound("404 Not Found: User or page does not exist")
                 if response.status == 403:
                     raise Exception("CLOUDFLARE_BLOCKED: 403 Forbidden")
                 if response.status != 200:
@@ -930,7 +950,7 @@ async def _fetch_curl_cffi(url: str, retries: int = FETCH_RETRIES) -> str:
                 return await client._fetch_once(url)
             except Exception as e:
                 error_msg = str(e)
-                if "404" in error_msg or "Not Found" in error_msg:
+                if isinstance(e, _PageNotFound):
                     raise
                 last_error = error_msg
                 print(

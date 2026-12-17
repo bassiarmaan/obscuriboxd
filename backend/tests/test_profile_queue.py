@@ -173,3 +173,34 @@ class WorkerTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await self.client.post("/worker/result", json=payload)).status_code, 200)
             self.assertEqual((await task)[0]["slug"], FILM["slug"])
             self.assertEqual((await self.client.post("/worker/renew", json=job)).status_code, 409)
+
+    async def test_profile_status_delivery_with_lease(self):
+        self.client.headers.update({"X-Worker-Ack": "1", "X-Worker-Lease": "1"})
+        for status, expected in (("private", q.PrivateProfile), ("not_found", q.ProfileNotFound)):
+            listener = await self.listener()
+            tasks = [asyncio.create_task(q.request_films("first")) for _ in range(2)]
+            claim = (await listener).json()
+            self.assertTrue(claim["accepts_profile_status"])
+            job = {"id": claim["id"]}
+            result = dict(job, status=status)
+            self.assertEqual((await self.client.post("/worker/result", json=result)).status_code, 409)
+            self.assertEqual((await self.client.post("/worker/ack", json=job)).status_code, 204)
+            self.assertEqual((await self.client.post("/worker/renew", json=job)).status_code, 204)
+            self.assertEqual((await self.client.post("/worker/result", json=result)).status_code, 200)
+            errors = await asyncio.gather(*tasks, return_exceptions=True)
+            for error in errors:
+                self.assertIsInstance(error, expected)
+                self.assertEqual(str(error), "")
+            self.assertIsNot(errors[0], errors[1])
+            self.assertEqual((await self.client.post("/worker/result", json=result)).status_code, 409)
+
+    async def test_status_excludes_films_and_extra_data(self):
+        listener = await self.listener()
+        task = asyncio.create_task(q.request_films("first"))
+        job = {"id": (await listener).json()["id"]}
+        for bad in (dict(status="private", films=[FILM]), dict(status="private", films=[]),
+                    dict(status="not_found", message="data"), dict(status="unknown")):
+            response = await self.client.post("/worker/result", json={**job, **bad})
+            self.assertEqual(response.status_code, 422)
+        self.assertEqual((await self.client.post("/worker/result", json=dict(job, films=[]))).status_code, 200)
+        self.assertIsNone(await task)

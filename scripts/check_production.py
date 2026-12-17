@@ -30,6 +30,14 @@ def check():
     ready = fetch(API + "/ready")
     if ready["status"] != "ready" or ready["refresh_overdue"]:
         raise RuntimeError(f"Check the weekly refresh. Service returned {ready}")
+    profiles = ready.get("profile_lookups")
+    if profiles == "degraded":
+        print("::warning::No full public profile observed across sustained lookup traffic. "
+              "Check the profile worker and upstream availability.")
+    elif profiles not in {"full_observed", "insufficient_data"}:
+        raise RuntimeError("Missing profile health report")
+    else:
+        print(f"Passive profile lookup status: {profiles}")
     films = fetch(WEB + "/catalogue.json.gz")
     measured = [f for f in films if (f["letterboxd_watches"] or 0) > 0]
     if len(measured) < 15_000 or len(measured) != ready["catalogue"]["measured"]:

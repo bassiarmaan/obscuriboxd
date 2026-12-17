@@ -43,3 +43,13 @@ After a release, test a public username with a known film count and check whethe
 `python3 scripts/check_production.py` compares the measured film count on both hosts, tests three public catalogue rows against the scoring endpoint and checks that the profile route rejects an empty username. It fails if the latest catalogue update is more than 14 days old. It does not exercise real member profiles. The `older_than_90_days` field on `/ready` tracks how many individual measured rows still need a refresh.
 
 [The GitHub Actions workflow](.github/workflows/reliability.yml) runs the production check daily and on manual dispatch. It also runs both test suites, compares the decompressed catalogue files and builds the frontend on main pushes and pull requests.
+
+The daily browser job runs independently of Render. It loads the production UI in headless Chrome, intercepts a synthetic recent-only profile and its successful retry, and verifies ZIP and saved-page imports using the deployed catalogue. It blocks uploads and third-party requests. The same tests run against a local production build on pull requests and main pushes. To run them manually, install frontend dependencies, then run `node tests/live/imports.mjs` and `node tests/live/preview.mjs` from `frontend`. Set `CHROME_BIN` to the Chrome executable if `google-chrome` is unavailable. Each script accepts an optional origin such as `http://127.0.0.1:3000`.
+
+The `profile_lookups` field on `/ready` reports observed full-history retrieval separately from catalogue readiness. It uses hourly in-memory aggregates from the current and previous 23 hours since process start. Each initial username lookup reaching the API contributes once, including partial histories and technical failures. Shared callers, confirmed private or missing profiles, wait-mode retries, imports and cache hits do not add samples. Repeated lookups can represent the same person.
+
+- `insufficient_data` means fewer than 10 eligible lookups or too little time between them.
+- `full_observed` means at least one complete history arrived in a sufficient sample. It says nothing about watch-count coverage or current worker availability.
+- `degraded` means at least 10 lookups across hour buckets at least two hours apart yielded no complete history. The scheduled production check emits a warning. Investigate upstream availability and the worker logs. The API can still serve imports and partial previews, so this signal never causes a restart.
+
+Only the state is public. The counters contain no usernames or film data and reset on each Render restart.

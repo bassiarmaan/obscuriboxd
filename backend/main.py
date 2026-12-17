@@ -8,7 +8,10 @@ import sqlite3
 from film_import import ImportRequest, analyze_export
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
-from scraper import enrich_from_catalogue, get_user_films
+from profile_health import ProfileHealth
+from scraper import (
+    PrivateProfile, ProfileNotFound, ProfileUnavailable, enrich_from_catalogue, get_user_films,
+)
 from profile_queue import router as profile_router, request_films, worker_waiting
 import re
 from genres import clean_genres
@@ -27,6 +30,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="Obscuriboxd API", version="1.0.0", lifespan=lifespan)
 app.include_router(profile_router)
 DATA_SOURCE_MARKER = "_obscuriboxd_data_source"
+profile_health = ProfileHealth()
 
 # CORS for frontend
 # In production, set FRONTEND_URL environment variable to your Vercel domain
@@ -118,6 +122,7 @@ def readiness(response: Response):
     if row["measured"] < MIN_FILMS_WITH_WATCHES:
         raise HTTPException(503, "Insufficient catalogue data")
     return {"status": "ready", "catalogue": dict(row),
+            "profile_lookups": profile_health.status(),
             "refresh_overdue": row["age_days"] is None or row["age_days"] > 14}
 
 
@@ -208,8 +213,18 @@ async def shared_lookup(username: str, *, resume: bool = False):
 
         def finished(done):
             _pending.pop(username, None)
-            if not done.cancelled():
-                done.exception()  # Consume failures even if the last caller disconnected.
+            if done.cancelled():
+                return
+            error = done.exception()  # Consume failures even if the last caller disconnected.
+            # Count each initial lookup once, regardless of how many callers share it.
+            if resume or isinstance(error, (ProfileNotFound, PrivateProfile)):
+                return
+            if error is not None:
+                profile_health.record(complete=False)
+            elif films := done.result():
+                profile_health.record(complete=all(
+                    f.get(DATA_SOURCE_MARKER, "full_scrape") == "full_scrape" for f in films
+                ))
 
         task.add_done_callback(finished)
     # The calculator only reads the shared rows. No history is retained after completion.
@@ -271,20 +286,14 @@ async def analyze_user(request: AnalyzeRequest, response: Response):
         raise
     except asyncio.TimeoutError:
         raise HTTPException(504, "Profile lookup timed out. Try again or use your export.")
+    except ProfileNotFound:
+        raise HTTPException(404, "Profile or watched films not found. Check the username and that the profile is public.")
+    except PrivateProfile:
+        raise HTTPException(403, "This profile is private.")
+    except ProfileUnavailable:
+        raise HTTPException(503, "The full profile is temporarily unavailable. Try again later or use an export.")
     except Exception as e:
         logging.getLogger(__name__).warning("Profile analysis failed (%s)", type(e).__name__)
-        error_msg = str(e)
-        error_lower = error_msg.lower()
-        if "not found" in error_lower:
-            raise HTTPException(status_code=404, detail=f"User '{username}' not found. Check the username and that the profile is public.")
-        if "private" in error_lower:
-            raise HTTPException(status_code=403, detail=f"User '{username}' has a private profile. Make it public to analyze it.")
-        if "cloudflare" in error_lower or "blocked" in error_lower or "403" in error_msg:
-            raise HTTPException(
-                status_code=503,
-                detail="Letterboxd is currently blocking requests from our server. Please try again in a little while."
-            )
-        # For other errors, return generic message
         raise HTTPException(
             status_code=500, 
             detail="Error analyzing user. Please try again later."
